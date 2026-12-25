@@ -85,7 +85,10 @@ def body(text, names):
     text = re.sub(r'\b(?:let|var) (\w+)(?:: (\w+))?(?: = ([^;]+))?;', declare, text)
     return re.sub(r'\bround\(', 'roundEven(', switches(text))
 
-out = ['''layout(std140, binding = 0) uniform Params { uvec4 v[16]; } params;
+out = ['''#ifndef PS2_DEFER
+#define PS2_DEFER 0u
+#endif
+layout(std140, binding = 0) uniform Params { uvec4 v[16]; } params;
 layout(std430, binding = 0) coherent buffer B0 { uint vram[]; };
 layout(std430, binding = 1) readonly buffer B1 { uint tables[]; };
 layout(std430, binding = 2) readonly buffer B2 { uint data[]; };
@@ -182,7 +185,7 @@ load = re.sub(r'data\[at \+ (\d+)u\]', lambda m: 'setup_words[(at >> 2u) + %du][
 load = load.replace('    s.tf = fmt_of(', '#ifndef K_TPSM\n    s.tf = fmt_of(')
 load = re.sub(r'(s\.tf = [^\n]*\n)', r'\1#endif\n', load)
 text = text[:i] + '@LOAD@' + text[j:]
-text = re.sub(r'\b(s|cur)\.fpsm\b', r'FPSM(\1)', text)
+text = re.sub(r'\b(s|cur|look)\.fpsm\b', r'FPSM(\1)', text)
 text = re.sub(r'\b(s|cur)\.tpsm\b', r'TPSM(\1)', text)
 swap('fmt_of(prm(9u),', 'fmt_of(FRAME_PSM,')
 swap('if (prm(9u) ==', 'if (FRAME_PSM ==')
@@ -198,7 +201,12 @@ uint table_at(""")
 swap('(s.dec != 0xFFFFFFFFu)', '(DECODED(s))')
 swap('    return (s.flags & f) != 0u;', '    if ((K_FLAGS_MASK & f) != 0u) return (K_FLAGS & f) != 0u;\n    return (s.flags & f) != 0u;')
 swap('    return (s.modes >> shift) & ((1u << bits) - 1u);', '    if ((K_MODES_MASK >> shift & 1u) != 0u) return (K_MODES >> shift) & ((1u << bits) - 1u);\n    return (s.modes >> shift) & ((1u << bits) - 1u);')
-swap('uint kind = kind_word;', 'uint kind = KIND(kind_word);')
+swap('uint kind = kind_word;', 'uint kind = KIND(kind_word);', 2)
+for word in ('data[at]', 'data[at + 3u]', 'data[at + 7u]'):
+    n = int(word[10] if '+' in word else 0)
+    field = {0: 'flags', 3: 'fpsm', 7: 'modes'}[n]
+    text, times = re.subn(r'(look\)?\.%s|FPSM\(look\)) = %s;' % (field, re.escape(word)), 'look.%s = setup_words[(at >> 2u) + %du][%d];' % (field, n // 4, n % 4), text)
+    assert times == 1, (word, times)
 
 # Rounding. PS2_EMULATE imitates the Switch's GPU on a PC: 1 without the corrections, 2 with them.
 swap('    return a * b - c * d;', """#if defined(PS2_EMULATE) && PS2_EMULATE == 1

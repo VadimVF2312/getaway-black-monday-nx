@@ -12,7 +12,7 @@ A study project that translates the PlayStation 2 game **The Getaway: Black Mond
 ## State
 
 - The PC build gets through the menus and opening into gameplay.
-- On the Switch the game runs, but gameplay was measured at 8 to 20 fps with build gpu-6. The limit is drawing on the GPU. Build gpu-7 reworks that; it has not been measured on a console yet.
+- On the Switch the game runs, but gameplay was measured at 13 to 22 fps with build gpu-7. The limit is drawing on the GPU. Build gpu-8 draws a frame with far fewer passes; it has not been measured on a console yet.
 
 ## How it works
 

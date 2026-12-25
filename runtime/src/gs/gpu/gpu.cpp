@@ -162,6 +162,14 @@ bool g_specialise = true;
 std::uint32_t g_variants_built = 0;
 double g_variants_ms = 0;
 
+// Whether nothing of what a draw covers shows through: no blending, no test on a texture's alpha or the frame's, and no
+// texture that the draw itself could change.
+bool replaces(const Variant &v) {
+    constexpr std::uint32_t kTests = 8u | 64u | 128u;
+    if ((v.flags_mask & kTests) != kTests || (v.flags & kTests)) return false;
+    return v.decoded == 1 || ((v.flags_mask & 2u) && !(v.flags & 2u));
+}
+
 int variant_index(const Variant &key, std::uint32_t entries) {
     std::size_t i = 0;
     while (i < g_variants.size() && !(g_variants[i].key == key)) ++i;
@@ -453,6 +461,40 @@ void add_spans(const std::uint32_t *rec, std::uint32_t lo, std::uint32_t hi) {
     }
 }
 
+// The texels an unfiltered sprite of whole-texel steps reads over its box, or false when that is not certain.
+bool sprite_texels(const std::uint32_t *rec, const std::uint32_t *setup, const int box[4], int rect[4]) {
+    if (rec[1] != 1 || (setup[0] & (16u | 16384u)) != 16u) return false;
+    float f[4], uv[6];
+    std::memcpy(f, rec + 4, sizeof f);
+    std::memcpy(uv, rec + 15, sizeof uv);
+    const std::uint32_t size[2] = {setup[15] & 0xFFu, setup[15] >> 8}, mode[2] = {(setup[7] >> 24) & 3u, (setup[7] >> 26) & 3u};
+    for (int axis = 0; axis < 2; ++axis) {
+        const float from = uv[axis] / 16.0f, span = uv[3 + axis] / 16.0f - from, wide = f[2 + axis];
+        if (wide == 0.0f || std::fabs(span) < std::fabs(wide) * 0.9995f || mode[axis] > 1) return false;
+        const auto texel = [&](int p) { return from + span * ((static_cast<float>(p) - f[axis]) / wide); };
+        const float a = texel(box[axis]), b = texel(box[2 + axis]);
+        // A little to each side, for the shader's own rounding.
+        const float lo = std::floor(std::min(a, b) - 0.01f), hi = std::floor(std::max(a, b) + 0.01f);
+        if (!(lo >= 0.0f) || !(hi < static_cast<float>(1u << size[axis]))) return false;
+        rect[axis] = static_cast<int>(lo);
+        rect[2 + axis] = static_cast<int>(hi);
+    }
+    return true;
+}
+
+// A sprite that takes its texels one to one from their middles: filtering it gives the very same texels.
+bool filter_is_idle(const std::uint32_t *rec, const std::uint32_t *setup) {
+    if (g_scale != 1 || rec[1] != 1 || (setup[0] & (2u | 16u | 16384u)) != (2u | 16u | 16384u)) return false;
+    float f[4], uv[6];
+    std::memcpy(f, rec + 4, sizeof f);
+    std::memcpy(uv, rec + 15, sizeof uv);
+    for (int axis = 0; axis < 2; ++axis) {
+        const float middle = uv[axis] / 16.0f - f[axis] - 0.5f;
+        if (uv[3 + axis] - uv[axis] != f[2 + axis] * 16.0f || f[2 + axis] <= 0.0f || middle != std::floor(middle)) return false;
+    }
+    return true;
+}
+
 bool reads_own_word(const std::uint32_t *rec, const std::uint32_t *setup) {
     const std::uint32_t fpsm = setup[3], tpsm = setup[14];
     if (rec[1] != 1 || (setup[0] & (16u | 16384u)) != 16u || setup[12] != setup[1] || setup[13] != setup[2]) return false;
@@ -486,6 +528,14 @@ bool read_rect(const std::uint32_t *rec, const std::uint32_t *setup, int &u0, in
     u1 = tw - 1;
     v1 = th - 1;
     if (rec[1] != 1 || !(setup[0] & 16u)) return false;
+    const int box[4] = {static_cast<int>(rec[2] & 0xFFFFu), static_cast<int>(rec[2] >> 16), static_cast<int>(rec[3] & 0xFFFFu), static_cast<int>(rec[3] >> 16)};
+    if (int texels[4]; sprite_texels(rec, setup, box, texels)) {
+        u0 = texels[0];
+        v0 = texels[1];
+        u1 = texels[2];
+        v1 = texels[3];
+        return true;
+    }
     float uv[6];
     std::memcpy(uv, rec + 15, sizeof uv);
     int a0 = static_cast<int>(std::floor(std::min(uv[0], uv[3]) / 16.0f)) - 1, a1 = static_cast<int>(std::ceil(std::max(uv[0], uv[3]) / 16.0f)) + 1;
@@ -664,6 +714,9 @@ std::uint64_t texture_stamp(const std::uint32_t *w) {
 std::unordered_map<std::uint64_t, std::uint32_t> g_decoded_at; // texture stamp -> offset in g_decoded
 std::unordered_map<std::uint64_t, std::uint32_t> g_decode_seen;
 bool g_decoded_full = false;
+// Textures the game draws itself are new every time; each keeps one place, or they would soon push out all the others.
+struct DrawnTexture { std::uint64_t stamp; std::uint32_t at; };
+std::unordered_map<std::uint64_t, DrawnTexture> g_decoded_drawn; // by address, format and size
 std::unordered_map<std::uint64_t, std::uint32_t> g_clut_at; // palettes loaded since the last submit, by content
 std::uint32_t g_clut_last = 0;                              // the slot last handed out
 
@@ -674,6 +727,7 @@ void plan_decodes(std::uint32_t prims) {
     // Commands run in order, so reusing the space is safe between batches but not within one.
     if (g_decoded_full) {
         g_decoded_at.clear();
+        g_decoded_drawn.clear();
         g_decoded_used = 0;
         g_decoded_full = false;
     }
@@ -690,15 +744,50 @@ void plan_decodes(std::uint32_t prims) {
         const Range tex = region(w[12], w[13], w[14], 0, 0, (1 << tw) - 1, (1 << th) - 1);
         if (g_scale > 1 && rendered(tex)) continue;
         const bool drawn = tex.overlaps(fb.lo, fb.hi) || (b.zwrite && tex.overlaps(z.lo, z.hi));
-        if (drawn) continue;
+        if (drawn) {
+            // The texture is often much larger than the part in use, and only its unused rows lie in the frame.
+            bool used = prims > 256;
+            for (std::uint32_t n = 0; n < prims && !used; ++n) {
+                const std::uint32_t *rec = b.prims.data() + n * kPrimWords;
+                if (rec[0] != i) continue;
+                int u0, v0, u1, v1;
+                read_rect(rec, w, u0, v0, u1, v1);
+                const Range t = region(w[12], w[13], w[14], u0, v0, u1, v1);
+                used = t.overlaps(fb.lo, fb.hi) || (b.zwrite && t.overlaps(z.lo, z.hi));
+            }
+            if (used) continue;
+        }
         const std::uint64_t stamp = texture_stamp(w);
         if (const auto found = g_decoded_at.find(stamp); found != g_decoded_at.end()) {
             w[24] = found->second;
             continue;
         }
         // A small batch does not pay for decoding a whole texture unless the texture comes back.
-        if (prims <= kDecodePrims && ++g_decode_seen[stamp] < 2) continue;
+        // One that covers a lot of the screen does: decoding costs far less than reading it raw for every pixel.
         const std::uint32_t words = 1u << (tw + th);
+        if (prims <= kDecodePrims && ++g_decode_seen[stamp] < 2) {
+            std::uint64_t covered = 0;
+            for (std::uint32_t n = 0; n < prims; ++n) {
+                if (b.prims[n * kPrimWords] != i) continue;
+                const std::uint32_t lo = b.boxes[n * 2], hi = b.boxes[n * 2 + 1];
+                covered += static_cast<std::uint64_t>((hi & 0xFFFFu) - (lo & 0xFFFFu) + 1) * ((hi >> 16) - (lo >> 16) + 1);
+            }
+            if (words > covered * (w[0] & 16384u ? 4u : 1u)) continue;
+        }
+        const bool paletted = w[14] == PSMT8 || w[14] == PSMT8H || w[14] == PSMT4 || w[14] == PSMT4HL || w[14] == PSMT4HH;
+        const bool own_place = !paletted && rendered(tex);
+        std::uint64_t place = 0;
+        if (own_place) {
+            for (const std::uint32_t v : {w[12], w[13], w[14], w[15], w[20], w[0] & 32768u}) place = mixed(place, v);
+            if (const auto old = g_decoded_drawn.find(place); old != g_decoded_drawn.end()) {
+                g_decoded_at.erase(old->second.stamp);
+                old->second.stamp = stamp;
+                w[24] = old->second.at;
+                g_decodes.push_back({i, w[24], words});
+                g_decoded_at.emplace(stamp, w[24]);
+                continue;
+            }
+        }
         if (g_decoded_used + words > kDecodedWords) {
             g_decoded_full = true;
             continue;
@@ -706,6 +795,7 @@ void plan_decodes(std::uint32_t prims) {
         w[24] = g_decoded_used;
         g_decodes.push_back({i, g_decoded_used, words});
         g_decoded_at.emplace(stamp, g_decoded_used);
+        if (own_place) g_decoded_drawn[place] = {stamp, g_decoded_used};
         g_decoded_used += words;
     }
 }
@@ -719,6 +809,8 @@ int rows_into_frame(const std::uint32_t *setup, const Batch &b) {
     const std::uint32_t per_row = std::max<std::uint32_t>(1, b.fbw * 64 / pw), pages = (setup[12] - b.fbp) / 32;
     return pages % per_row ? -1 : static_cast<int>(pages / per_row);
 }
+
+void forget_drawn_halves();
 
 std::uint32_t snapshot_batch(std::uint32_t prims, std::uint32_t &lo, std::uint32_t &hi, std::uint32_t &stride, std::uint32_t &run) {
     Batch &b = g_batch;
@@ -1013,7 +1105,14 @@ void flush_batch() {
         g_commands.push_back({kRaster, std::min(tiles, 1024u), (tiles + 1023) / 1024, param});
 #ifdef PS2_GPU_GL
         g_commands.back().setups = window;
-        if (g_specialise) g_commands.back().variant = variant_index(run.variant, total);
+        // The program that colours only what shows needs one write mask for all, and frame and depth apart.
+        bool fits = true;
+        if (g_specialise && replaces(run.variant)) {
+            const std::uint32_t mask = b.setups[b.prims[from * kPrimWords] * kSetupWords + 4];
+            fits = !shared;
+            for (std::uint32_t i = from; fits && i < to; ++i) fits = b.setups[b.prims[i * kPrimWords] * kSetupWords + 4] == mask;
+        }
+        if (g_specialise && fits) g_commands.back().variant = variant_index(run.variant, total);
 #endif
     }
     mark_rendered(pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy));
@@ -1023,6 +1122,7 @@ void flush_batch() {
     b.prims.clear();
     b.setups.clear();
     b.boxes.clear();
+    forget_drawn_halves();
     g_batch_reads.clear();
     b.key = ~0ull;
     b.minx = b.miny = 1 << 30;
@@ -1484,6 +1584,7 @@ void build_variant() {
     if (k.tpsm != 0xFF) head += "#define K_TPSM " + std::to_string(k.tpsm) + "u\n";
     if (k.decoded < 2) head += k.decoded ? "#define K_DECODED true\n" : "#define K_DECODED false\n";
     if (k.kind < 4) head += "#define K_KIND " + std::to_string(k.kind) + "u\n";
+    if (replaces(k)) head += "#define PS2_DEFER 1u\n";
     best->program = gl::program("raster variant", head.c_str(), kGsShader);
     best->failed = !best->program;
     g_variants_ms += micros_since(start) / 1000.0;
@@ -1734,7 +1835,9 @@ std::uint32_t make_setup(const State &st, std::uint64_t attr, std::uint32_t *w) 
     if (attr & 0x40u) flags |= 8u;
     if (attr & 0x100u) flags |= 16u;
     if ((c.zbuf >> 32) & 1u) flags |= 32u;
-    if (c.test & 1u) flags |= 64u;
+    // A test that always passes (also: alpha >= 0) is no test.
+    const std::uint32_t atst = static_cast<std::uint32_t>(c.test >> 1) & 7u, aref = static_cast<std::uint32_t>(c.test >> 4) & 0xFFu;
+    if ((c.test & 1u) && atst != 1u && !(atst == 5u && aref == 0u)) flags |= 64u;
     if ((c.test >> 14) & 1u) flags |= 128u;
     if ((c.test >> 15) & 1u) flags |= 256u;
     if ((c.test >> 16) & 1u) flags |= 512u;
@@ -1849,6 +1952,45 @@ bool drawn_under(const Batch &b, const int rect[4]) {
         if (hits(static_cast<int>(lo & 0xFFFFu), static_cast<int>(lo >> 16), static_cast<int>(hi & 0xFFFFu), static_cast<int>(hi >> 16))) return true;
     }
     return false;
+}
+
+bool is_16bit(std::uint32_t psm) { return psm == PSMCT16 || psm == PSMCT16S || psm == PSMZ16 || psm == PSMZ16S; }
+
+// Which halves of which 256-byte blocks a batch into a 16-bit frame has drawn over. All 16-bit formats arrange a block
+// alike, its left eight pixels in the low half of each word and the others in the high half; only the blocks' order differs.
+// The game moves colour channels about with strips eight pixels wide that read the frame as another 16-bit format.
+struct DrawnHalves {
+    std::vector<std::uint64_t> bits = std::vector<std::uint64_t>(kMemorySize / 256 * 2 / 64, 0);
+    std::vector<std::uint32_t> set;
+    std::size_t boxes = 0;
+} g_drawn_halves;
+
+template <class F> bool each_half(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, int x0, int y0, int x1, int y1, F &&found) {
+    for (int y = y0 / 8; y <= y1 / 8; ++y)
+        for (int x = x0 / 8; x <= x1 / 8; ++x)
+            if (found(block_at(psm, bp, bw, static_cast<std::uint32_t>(x) * 8, static_cast<std::uint32_t>(y) * 8) * 2 + (static_cast<std::uint32_t>(x) & 1u))) return true;
+    return false;
+}
+
+void forget_drawn_halves() {
+    for (const std::uint32_t at : g_drawn_halves.set) g_drawn_halves.bits[at / 64] = 0;
+    g_drawn_halves.set.clear();
+    g_drawn_halves.boxes = 0;
+}
+
+bool halves_drawn(const Batch &b, const std::uint32_t *setup, const int rect[4]) {
+    DrawnHalves &d = g_drawn_halves;
+    for (; d.boxes < b.boxes.size(); d.boxes += 2) {
+        const std::uint32_t lo = b.boxes[d.boxes], hi = b.boxes[d.boxes + 1];
+        each_half(b.fpsm, b.fbp, b.fbw, static_cast<int>(lo & 0xFFFFu), static_cast<int>(lo >> 16), static_cast<int>(hi & 0xFFFFu), static_cast<int>(hi >> 16), [&](std::uint32_t at) {
+            if (!(d.bits[at / 64] >> (at % 64) & 1u)) {
+                d.bits[at / 64] |= 1ull << (at % 64);
+                d.set.push_back(at);
+            }
+            return false;
+        });
+    }
+    return each_half(setup[14], setup[12], setup[13], rect[0], rect[1], rect[2], rect[3], [&](std::uint32_t at) { return (d.bits[at / 64] >> (at % 64) & 1u) != 0; });
 }
 
 void attrs(std::uint32_t *rec, int n, const Vertex &v, bool fst, const Vertex *color) {
@@ -2066,6 +2208,7 @@ void draw(const State &st, const Vertex *v, int count) {
         }
     }
     const std::uint32_t *setup = cache.setup;
+    std::uint32_t unfiltered[kSetupWords];
     const std::uint32_t flags = cache.flags;
     const bool fst = flags & 16u, iip = flags & 1u;
     const int ofx = static_cast<int>(c.xyoffset & 0xFFFFu), ofy = static_cast<int>((c.xyoffset >> 32) & 0xFFFFu);
@@ -2159,6 +2302,11 @@ void draw(const State &st, const Vertex *v, int count) {
     maxx = std::min(maxx, 2047);
     maxy = std::min(maxy, 2047);
     if (minx > maxx || miny > maxy) return;
+    if (filter_is_idle(rec, setup)) {
+        std::memcpy(unfiltered, setup, sizeof unfiltered);
+        unfiltered[0] &= ~16384u;
+        setup = unfiltered;
+    }
 
     Batch &b = g_batch;
     const bool zte = flags & 512u;
@@ -2171,7 +2319,8 @@ void draw(const State &st, const Vertex *v, int count) {
             const auto written = [&](const Range &t) { return t.overlaps(b.fb_range.lo, b.fb_range.hi) || (b.zwrite && t.overlaps(b.z_range.lo, b.z_range.hi)); };
             int rect[4];
             if (written(tex)) {
-                if (!texel_rect(setup, v, count, prim, fst, rect)) {
+                const int box[4] = {minx, miny, maxx, maxy};
+                if (!sprite_texels(rec, setup, box, rect) && !texel_rect(setup, v, count, prim, fst, rect)) {
                     emit_all();
                 } else {
                     const Range used = region(setup[12], setup[13], setup[14], rect[0], rect[1], rect[2], rect[3]);
@@ -2184,7 +2333,11 @@ void draw(const State &st, const Vertex *v, int count) {
                         rect[1] += down * static_cast<int>(ph);
                         rect[3] += down * static_cast<int>(ph);
                     }
-                    const bool frame = !cached && (down > 0 && rect[2] < static_cast<int>(b.fbw * 64) ? drawn_under(b, rect) : shares_frame(setup, b) ? drawn_under(b, rect) : used.overlaps(b.fb_range.lo, b.fb_range.hi));
+                    bool frame = !cached && (down > 0 && rect[2] < static_cast<int>(b.fbw * 64) ? drawn_under(b, rect) : shares_frame(setup, b) ? drawn_under(b, rect) : used.overlaps(b.fb_range.lo, b.fb_range.hi));
+                    if (frame && is_16bit(b.fpsm) && is_16bit(setup[14]) && b.boxes.size() / 2 <= 256) {
+                        int texels[4];
+                        if (sprite_texels(rec, setup, box, texels)) frame = halves_drawn(b, setup, texels);
+                    }
                     if (frame || (b.zwrite && used.overlaps(b.z_range.lo, b.z_range.hi))) emit_all();
                 }
             }

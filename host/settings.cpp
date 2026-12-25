@@ -80,7 +80,7 @@ void load_settings(const std::string &path) {
     if (debug & 2) set_env("PS2_DECODE", "0");
     ps2::g_options.widescreen = wide;
 #ifdef PS2_GPU_GL
-    ps2::g_gl_host.shader_list = path.substr(0, path.find_last_of("/\\") + 1) + "shaders2.txt"; // the first list was for batches that were not split yet
+    ps2::g_gl_host.shader_list = path.substr(0, path.find_last_of("/\\") + 1) + "shaders3.txt"; // the first list was for batches that were not split yet
 #endif
     std::fprintf(stderr, "[settings] %s: scale=%s widescreen=%d renderer=%s debug=%d\n", path.c_str(), scale.c_str(), wide ? 1 : 0, renderer.c_str(), debug);
 }
