@@ -826,15 +826,22 @@ fn visible(s: Setup, y: i32, z: u32) -> bool {
     return true;
 }
 
+// Set for a sprite that takes its texels one to one: the texel, with no interpolation needed.
+var<private> straight: bool = false;
+var<private> straight_x: i32 = 0;
+var<private> straight_y: i32 = 0;
+
 fn plot(s: Setup, k: u32, z: u32, at: Attr) {
     var r = i32(at.r);
     var g = i32(at.g);
     var b = i32(at.b);
     var a = i32(at.a);
     if (has(s, F_TME)) {
-        var u: f32;
-        var v: f32;
-        if (has(s, F_FST)) {
+        var u = 0.0;
+        var v = 0.0;
+        if (straight) {
+            // The texel is known already.
+        } else if (has(s, F_FST)) {
             u = at.s / 16.0;
             v = at.t / 16.0;
         } else {
@@ -845,7 +852,12 @@ fn plot(s: Setup, k: u32, z: u32, at: Attr) {
             u = ratio(at.s, q) * f32(1u << s.tw);
             v = ratio(at.t, q) * f32(1u << s.th);
         }
-        let t = sample(s, u, v, k);
+        var t = 0u;
+        if (straight) {
+            t = fetch(s, straight_x, straight_y, k);
+        } else {
+            t = sample(s, u, v, k);
+        }
         let tr = i32(t & 0xFFu);
         let tg = i32((t >> 8u) & 0xFFu);
         let tb = i32((t >> 16u) & 0xFFu);
@@ -1169,6 +1181,14 @@ fn shade(p: u32, kind_word: u32, setup_at: u32, x: i32, y: i32, k: u32, px: f32,
     let e = quad(p, 1u);
     let g = quad(p, 2u);
     let q3 = quad(p, 3u);
+    straight = SCALE == 1u && kind == 1u && g.x != 0u;
+    if (straight) {
+        straight_x = x + i32(g.y);
+        straight_y = y + i32(g.z);
+        let c = colour(q3.y);
+        plot(cur, k, z, Attr(c.x, c.y, c.z, c.w, 0.0, 0.0, 1.0, f32((g.w >> 8u) & 0xFFu)));
+        return;
+    }
     let q4 = quad(p, 4u);
     let q5 = quad(p, 5u);
     var at: Attr;

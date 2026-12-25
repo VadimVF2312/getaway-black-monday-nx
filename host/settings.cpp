@@ -22,7 +22,10 @@ const char kDefaults[] =
     "widescreen=1\n"
     "\n"
     "; gpu, or cpu for the slow software renderer (always scale 1)\n"
-    "renderer=gpu\n";
+    "renderer=gpu\n"
+    "\n"
+    "; GPU clock of the Switch in handheld mode, MHz: 460 is faster, 307 (the usual one) saves battery\n"
+    "handheld_gpu=460\n";
 
 void set_env(const char *name, const char *value) {
     if (std::getenv(name)) return;
@@ -41,6 +44,8 @@ std::string trimmed(const std::string &s) {
 }
 
 }
+
+int g_handheld_gpu = 460;
 
 void load_settings(const std::string &path) {
     std::string scale = "1", renderer = "gpu";
@@ -64,6 +69,8 @@ void load_settings(const std::string &path) {
                 wide = value != "0";
             } else if (key == "debug") {
                 debug = std::atoi(value.c_str());
+            } else if (key == "handheld_gpu") {
+                g_handheld_gpu = std::atoi(value.c_str()) >= 460 ? 460 : 307;
             } else if (key == "renderer") {
                 renderer = value == "cpu" ? "cpu" : "gpu";
             }

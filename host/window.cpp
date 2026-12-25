@@ -19,6 +19,7 @@
 #endif
 #ifdef __SWITCH__
 #include <switch.h>
+#include "settings.hpp"
 #endif
 
 #include <algorithm>
@@ -110,6 +111,24 @@ bool make_gl(SDL_Window *window, bool shown) {
 void use_core(int core) {
     const Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core);
     if (R_FAILED(rc)) std::fprintf(stderr, "[switch] cannot move thread to core %d: 0x%X\n", core, rc);
+}
+
+u32 g_old_clock = 0; // the handheld configuration to go back to, if it was changed
+
+// In handheld mode the GPU runs at 307 MHz unless a game asks for more. This is one of the system's own configurations,
+// CPU 1020, GPU 460.8, memory 1600 MHz; docked mode keeps its usual 768 MHz.
+void raise_handheld_clock() {
+    constexpr u32 kFast = 0x92220007;
+    u32 before = 0, after = 0, docked = 0;
+    Result rc = apmGetPerformanceConfiguration(ApmPerformanceMode_Normal, &before);
+    if (R_SUCCEEDED(rc) && g_handheld_gpu == 460 && before != kFast) {
+        rc = apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, kFast);
+        if (R_SUCCEEDED(rc)) g_old_clock = before;
+    }
+    apmGetPerformanceConfiguration(ApmPerformanceMode_Normal, &after);
+    apmGetPerformanceConfiguration(ApmPerformanceMode_Boost, &docked);
+    std::fprintf(stderr, "[switch] %s now; clocks: handheld %08X -> %08X, docked %08X, result 0x%X\n",
+                 appletGetOperationMode() == AppletOperationMode_Console ? "docked" : "handheld", before, after, docked, rc);
 }
 #endif
 
@@ -558,6 +577,7 @@ int run_window(const std::function<int()> &emulate) {
     // Only software drawing gains from this: the mode raises the CPU clock and drops the GPU to its lowest.
     if (g_gpu_present) {
         std::fprintf(stderr, "[switch] drawing on the GPU, normal clocks\n");
+        raise_handheld_clock();
         ps2::g_gl_host.boost = [](bool on) { appletSetCpuBoostMode(on ? ApmCpuBoostMode_FastLoad : ApmCpuBoostMode_Normal); };
     }
     else if (const Result rc = appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad); R_FAILED(rc)) std::fprintf(stderr, "[switch] cpu boost: 0x%X\n", rc);
@@ -671,6 +691,7 @@ int run_window(const std::function<int()> &emulate) {
 #ifdef __SWITCH__
     pthread_join(emu_thread, nullptr);
     appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
+    if (g_old_clock) apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, g_old_clock);
 #else
     emulation.join();
 #endif

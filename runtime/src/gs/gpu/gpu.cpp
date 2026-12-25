@@ -495,6 +495,24 @@ bool filter_is_idle(const std::uint32_t *rec, const std::uint32_t *setup) {
     return true;
 }
 
+// For an unfiltered sprite of the same size as its piece of texture: how far its texels are from its pixels.
+void note_straight(std::uint32_t *rec, const std::uint32_t *setup) {
+    if (g_scale != 1 || rec[1] != 1 || (setup[0] & (2u | 16u | 16384u)) != (2u | 16u)) return;
+    float f[4], uv[6];
+    std::memcpy(f, rec + 4, sizeof f);
+    std::memcpy(uv, rec + 15, sizeof uv);
+    int offset[2];
+    for (int axis = 0; axis < 2; ++axis) {
+        const float shift = uv[axis] / 16.0f - f[axis];
+        // Just under a whole texel the shader's rounding decides, so those go the long way.
+        if (uv[3 + axis] - uv[axis] != f[2 + axis] * 16.0f || f[2 + axis] <= 0.0f || !(shift - std::floor(shift) < 0.98f)) return;
+        offset[axis] = static_cast<int>(std::floor(shift));
+    }
+    rec[8] = 1;
+    rec[9] = static_cast<std::uint32_t>(offset[0]);
+    rec[10] = static_cast<std::uint32_t>(offset[1]);
+}
+
 bool reads_own_word(const std::uint32_t *rec, const std::uint32_t *setup) {
     const std::uint32_t fpsm = setup[3], tpsm = setup[14];
     if (rec[1] != 1 || (setup[0] & (16u | 16384u)) != 16u || setup[12] != setup[1] || setup[13] != setup[2]) return false;
@@ -1541,7 +1559,7 @@ void profile_switch(int kind) {
             p.ms[p.kinds[i]] += static_cast<double>(ns) / 1e6;
         }
         std::sort(order.rbegin(), order.rend());
-        for (std::size_t i = 0; i < std::min<std::size_t>(order.size(), 12); ++i)
+        for (std::size_t i = 0; i < std::min<std::size_t>(order.size(), 40); ++i)
             std::fprintf(stderr, "[gpu-top] %.2f %s %s\n", static_cast<double>(order[i].first) / 1e6, kEntryPoints[p.kinds[order[i].second]], g_trace_notes[order[i].second].c_str());
         p.kinds.clear();
         return;
@@ -2307,6 +2325,7 @@ void draw(const State &st, const Vertex *v, int count) {
         unfiltered[0] &= ~16384u;
         setup = unfiltered;
     }
+    note_straight(rec, setup);
 
     Batch &b = g_batch;
     const bool zte = flags & 512u;
