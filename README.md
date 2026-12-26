@@ -12,12 +12,14 @@ A study project that translates the PlayStation 2 game **The Getaway: Black Mond
 ## State
 
 - The PC build gets through the menus and opening into gameplay.
-- On the Switch the game runs, but gameplay was measured at 20 to 32 fps with build gpu-8. The limit is drawing on the GPU. Build gpu-9 also asks for the 460 MHz GPU clock in handheld mode (`handheld_gpu=307` in settings.ini goes back to the usual one), and gpu-10 looks through fewer primitives per pixel where many small ones share a tile (7 to 11% less drawing time on a PC; `debug=4` in settings.ini turns it off). Neither has been measured on a console yet.
+- On the Switch the game runs, but gameplay was measured at 20 to 32 fps with builds gpu-8 and gpu-10. Build gpu-12 changes two things and has not been measured on a console yet:
+  - Triangles go to the GPU's own rasterizer instead of compute shaders (taken from the port of the first The Getaway). The picture differs slightly from the exact one; `renderer=exact` in settings.ini draws every pixel as the PlayStation 2 does, slower.
+  - All VU1 programs in the game's executable are translated. Before, seven of those the opening scenes use ran in an interpreter. Should one still be missing, the Switch build saves it to `/switch/getawaybm/vu1` and names it in the log.
 
 ## How it works
 
 - `recomp/`: `eerecomp` translates the main processor's code to C++, `vurecomp` the VU1 programs.
-- `runtime/`: the rest of the console. The GS is drawn by compute shaders (`runtime/src/gs/gpu/gs.wgsl`, turned into GLSL by `scripts/wgsl_to_glsl.py`).
+- `runtime/`: the rest of the console. The GS is drawn with OpenGL (`runtime/src/gs/gpu`): `hardware.inc` hands triangles and sprites to the rasterizer, compute shaders do the rest and the exact mode.
 - `host/`: the Windows and Switch programs around it.
 
 ## Building the NRO

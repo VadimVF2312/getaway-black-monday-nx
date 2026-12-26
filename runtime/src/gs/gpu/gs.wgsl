@@ -12,12 +12,6 @@ struct Params {
 @group(0) @binding(7) var<storage, read_write> decoded: array<u32>;
 
 override SCALE: u32 = 1u;
-// 1 draws at 1.5x: memory is laid out as for SCALE 2, but every 2x2 pixels get 3x3 samples instead of 4x4.
-// Along each axis an even pixel has two samples and an odd one has a single sample, kept in both of its slots.
-override HALVES: u32 = 0u;
-// 1 for draws whose every pixel simply replaces what was there: only the last primitive to pass the depth test is
-// coloured, once all of them have been tested.
-override DEFER: u32 = 0u;
 
 const PSMCT32: u32 = 0x00u;
 const PSMCT24: u32 = 0x01u;
@@ -245,22 +239,6 @@ fn store(l: Loc, k: u32, value: u32) {
     atomicOr(&vram[w], (value & l.mask) << l.shift);
 }
 
-var<private> put_wide: u32 = 0u;
-var<private> put_tall: u32 = 0u;
-
-fn put(l: Loc, k: u32, value: u32) {
-    store(l, k, value);
-    if (put_wide != 0u) {
-        store(l, k + 1u, value);
-    }
-    if (put_tall != 0u) {
-        store(l, k + 2u, value);
-        if (put_wide != 0u) {
-            store(l, k + 3u, value);
-        }
-    }
-}
-
 fn write_sample(psm: u32, bp: u32, bw: u32, x: u32, y: u32, k: u32, value: u32) {
     store(locate(psm, bp, bw, x, y), k, value);
 }
@@ -370,43 +348,49 @@ fn copy_write(@builtin(global_invocation_id) gid: vec3<u32>) {
     write_sample(prm(2u), prm(0u), prm(1u), (prm(3u) + x) & 0x7FFu, (prm(4u) + y) & 0x7FFu, k, scratch[(sy * w + sx) * n + k]);
 }
 
-// One workgroup per palette load. Each 16-entry block of the new palette names the load that last wrote it,
-// or 0xFFFFFFFF for the palette from before the first of them, so the loads do not wait for one another.
-fn clut_entry(first: u32, n: u32, k: u32) -> u32 {
-    let writer = data[first + n * 44u + 12u + (k >> 4u)];
-    if (writer == 0xFFFFFFFFu) {
-        return clut[data[first] * CLUT_ENTRIES + k];
-    }
-    let r = first + writer * 44u;
-    let cbp = data[r + 2u];
-    let cpsm = data[r + 3u];
-    if (data[r + 4u] != 0u) {
-        let e = (k - data[r + 5u] * 16u) & 511u;
-        return read_pixel(cpsm, cbp, data[r + 7u], data[r + 8u] * 16u + e, data[r + 9u]);
-    }
-    if (data[r + 6u] != 0u) {
-        let e = (k & ~0x18u) | ((k & 0x08u) << 1u) | ((k & 0x10u) >> 1u);
-        return read_pixel(cpsm, cbp, 1u, e & 15u, e >> 4u);
-    }
-    return read_pixel(cpsm, cbp, 1u, k & 7u, (k >> 3u) & 1u);
-}
-
 @compute @workgroup_size(256)
-fn load_clut(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) k: u32) {
-    let first = prm(0u);
-    let dst = data[first + wid.x * 44u + 1u] * CLUT_ENTRIES;
-    clut[dst + k] = clut_entry(first, wid.x, k);
-    clut[dst + k + 256u] = clut_entry(first, wid.x, k + 256u);
+fn load_clut(@builtin(local_invocation_index) k: u32) {
+    let count = prm(1u);
+    for (var n = 0u; n < count; n = n + 1u) {
+        let r = prm(0u) + n * 12u;
+        let src = data[r] * CLUT_ENTRIES;
+        let dst = data[r + 1u] * CLUT_ENTRIES;
+        clut[dst + k] = clut[src + k];
+        clut[dst + k + 256u] = clut[src + k + 256u];
+        storageBarrier();
+        let cbp = data[r + 2u];
+        let cpsm = data[r + 3u];
+        let csm = data[r + 4u];
+        let csa = data[r + 5u];
+        let eight = data[r + 6u] != 0u;
+        var entries = 16u;
+        if (eight) {
+            entries = 256u;
+        }
+        if (k < entries) {
+            if (csm != 0u) {
+                clut[dst + ((csa * 16u + k) & 511u)] = read_pixel(cpsm, cbp, data[r + 7u], data[r + 8u] * 16u + k, data[r + 9u]);
+            } else {
+                var x = k & 7u;
+                var y = k >> 3u;
+                var slot = ((csa & 15u) * 16u + k) & 255u;
+                if (eight) {
+                    let j = (k & ~0x18u) | ((k & 0x08u) << 1u) | ((k & 0x10u) >> 1u);
+                    x = j & 15u;
+                    y = j >> 4u;
+                    slot = k;
+                }
+                clut[dst + slot] = read_pixel(cpsm, cbp, 1u, x, y);
+            }
+        }
+        storageBarrier();
+    }
 }
 
 @compute @workgroup_size(8, 8)
 fn display(@builtin(global_invocation_id) gid: vec3<u32>) {
-    var w = prm(5u) * SCALE;
-    var h = prm(6u) * SCALE;
-    if (HALVES != 0u) {
-        w = (prm(5u) * 3u + 1u) / 2u;
-        h = (prm(6u) * 3u + 1u) / 2u;
-    }
+    let w = prm(5u) * SCALE;
+    let h = prm(6u) * SCALE;
     if (gid.x >= w || gid.y >= h) {
         return;
     }
@@ -415,15 +399,7 @@ fn display(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (prm(7u) != 0u) {
         sy = gid.y / 2u;
     }
-    var x = gid.x / SCALE;
-    var y = sy / SCALE;
-    var k = (sy % SCALE) * SCALE + gid.x % SCALE;
-    if (HALVES != 0u) {
-        x = gid.x * 2u / 3u;
-        y = sy * 2u / 3u;
-        k = ((sy % 3u) & 1u) * 2u + ((gid.x % 3u) & 1u);
-    }
-    var c = read_sample(psm, prm(0u), prm(1u), prm(3u) + x, prm(4u) + y, k);
+    var c = read_sample(psm, prm(0u), prm(1u), prm(3u) + gid.x / SCALE, prm(4u) + sy / SCALE, (sy % SCALE) * SCALE + gid.x % SCALE);
     if (psm == PSMCT16 || psm == PSMCT16S) {
         c = ((c & 0x1Fu) << 3u) | ((c & 0x3E0u) << 6u) | ((c & 0x7C00u) << 9u);
     }
@@ -463,6 +439,8 @@ struct Setup {
     zmax: u32,
     dec: u32,
     tf: Fmt,
+    ff: Fmt,
+    zf: Fmt,
 }
 
 const F_IIP: u32 = 1u;
@@ -516,6 +494,8 @@ fn load_setup(at: u32) -> Setup {
     s.zmax = data[at + 23u];
     s.dec = data[at + 24u];
     s.tf = fmt_of(s.tpsm, s.tbp, s.tbw);
+    s.ff = fmt_of(s.fpsm, s.fbp, s.fbw);
+    s.zf = fmt_of(s.zpsm, s.zbp, s.fbw);
     return s;
 }
 
@@ -573,87 +553,10 @@ var<private> snapshot_lo: u32 = 0u;
 var<private> snapshot_hi: u32 = 0u;
 var<private> snapshot_stride: u32 = 1u;
 var<private> snapshot_run: u32 = 1u;
-var<private> snapshot_inverse: f32 = 1.0;
-
-// A batch draws to one frame and one depth buffer, so a pixel keeps both of its values here while it goes through the
-// primitives, and memory is read and written once instead of for each of them.
-var<private> frame_at: Loc;
-var<private> depth_at: Loc;
-var<private> sample_at: u32 = 0u;
-var<private> frame_value: u32 = 0u;
-var<private> depth_value: u32 = 0u;
-var<private> frame_known: bool = false;
-var<private> depth_known: bool = false;
-var<private> frame_dirty: bool = false;
-var<private> depth_dirty: bool = false;
-// Set where frame and depth share memory: then nothing is kept.
-var<private> keep_nothing: bool = false;
-
-fn write_kept() {
-    if (frame_dirty) {
-        put(frame_at, sample_at, frame_value);
-        frame_dirty = false;
-    }
-    if (depth_dirty) {
-        put(depth_at, sample_at, depth_value);
-        depth_dirty = false;
-    }
-}
-
-fn get_frame() -> u32 {
-    if (!frame_known) {
-        frame_value = load_at(frame_at, sample_at);
-        frame_known = !keep_nothing;
-    }
-    return frame_value;
-}
-
-fn get_depth() -> u32 {
-    if (!depth_known) {
-        depth_value = load_at(depth_at, sample_at);
-        depth_known = !keep_nothing;
-    }
-    return depth_value;
-}
-
-fn set_frame(value: u32) {
-    frame_value = value;
-    frame_known = !keep_nothing;
-    frame_dirty = true;
-    if (keep_nothing) {
-        write_kept();
-    }
-}
-
-fn set_depth(value: u32) {
-    depth_value = value & depth_at.mask;
-    depth_known = !keep_nothing;
-    depth_dirty = true;
-    if (keep_nothing) {
-        write_kept();
-    }
-}
 
 fn load_texel(l: Loc, k: u32) -> u32 {
-    if (l.word >= snapshot_lo && l.word < snapshot_hi) {
-        // The remainder by snapshot_stride. GPUs have no integer division; offsets are below 2^20, so the quotient from
-        // floats is off by one at most.
-        let offset = l.word - snapshot_lo;
-        let rows = u32(f32(offset) * snapshot_inverse);
-        var column = i32(offset) - i32(rows * snapshot_stride);
-        if (column < 0) {
-            column = column + i32(snapshot_stride);
-        }
-        if (column >= i32(snapshot_stride)) {
-            column = column - i32(snapshot_stride);
-        }
-        if (u32(column) < snapshot_run) {
-            return (scratch[offset * SCALE * SCALE + k] >> l.shift) & l.mask;
-        }
-    }
-    // A sprite may read the very pixel it draws.
-    if (l.word == frame_at.word || l.word == depth_at.word) {
-        write_kept();
+    if (l.word >= snapshot_lo && l.word < snapshot_hi && (l.word - snapshot_lo) % snapshot_stride < snapshot_run) {
+        return (scratch[(l.word - snapshot_lo) * SCALE * SCALE + k] >> l.shift) & l.mask;
     }
     return load_at(l, k);
 }
@@ -702,12 +605,9 @@ fn convert(s: Setup, raw: u32) -> u32 {
     }
 }
 
-const TEXEL_SLACK: f32 = 0.00048828125;
-
 fn sample(s: Setup, uin: f32, vin: f32, k: u32) -> u32 {
     if (!has(s, F_BILINEAR)) {
-        // Division is a little short on some GPUs: a texel that should be 3.0 comes out as 2.9999998.
-        return fetch(s, i32(floor(uin + TEXEL_SLACK)), i32(floor(vin + TEXEL_SLACK)), k);
+        return fetch(s, i32(floor(uin)), i32(floor(vin)), k);
     }
     let u = uin - 0.5;
     let v = vin - 0.5;
@@ -730,11 +630,11 @@ fn blend4(c00: u32, c10: u32, c01: u32, c11: u32, fx: f32, fy: f32) -> u32 {
     return out;
 }
 
-fn read_frame(s: Setup) -> u32 {
-    let raw = get_frame();
+fn read_frame(s: Setup, l: Loc, k: u32) -> u32 {
+    let raw = load_at(l, k);
     switch s.fpsm {
         case 0x01u {
-            return (raw & 0xFFFFFFu) | 0x80000000u;
+            return raw | 0x80000000u;
         }
         case 0x02u, 0x0Au {
             var a = 0u;
@@ -757,30 +657,29 @@ fn pack16(v: u32) -> u32 {
     return ((v >> 3u) & 0x1Fu) | (((v >> 11u) & 0x1Fu) << 5u) | (((v >> 19u) & 0x1Fu) << 10u) | a;
 }
 
-fn write_frame(s: Setup, c: u32, mask: u32) {
+fn write_frame(s: Setup, l: Loc, k: u32, c: u32, mask: u32) {
     switch s.fpsm {
         case 0x02u, 0x0Au {
+            let old = load_at(l, k);
             var m16 = pack16(mask);
             if ((mask & 0x80000000u) != 0u) {
                 m16 = m16 | 0x8000u;
             }
-            var v = pack16(c);
-            if (m16 != 0u) {
-                v = (v & ~m16) | (get_frame() & m16);
-            }
-            set_frame(v);
+            store(l, k, (pack16(c) & ~m16) | (old & m16));
         }
         case 0x01u {
-            // The whole word is kept; its top byte belongs to someone else.
+            let l32 = Loc(l.word, 0u, 0xFFFFFFFFu);
+            let old = load_at(l32, k);
             let m = mask | 0xFF000000u;
-            set_frame((c & ~m) | (get_frame() & m));
+            store(l32, k, (c & ~m) | (old & m));
         }
         default {
             var v = c;
             if (mask != 0u) {
-                v = (c & ~mask) | (get_frame() & mask);
+                let old = load_at(l, k);
+                v = (c & ~mask) | (old & mask);
             }
-            set_frame(v);
+            store(l, k, v);
         }
     }
 }
@@ -794,54 +693,59 @@ struct Attr {
     t: f32,
     q: f32,
     f: f32,
+    z: u32,
 }
 
-// The tests that need no colour. They come before a primitive's colours and texture coordinates are even loaded.
-// The scissor is not among them: it is already in the primitive's box.
-fn visible(s: Setup, y: i32, z: u32) -> bool {
+fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
+    if (x < s.scax0 || x > s.scax1 || y < s.scay0 || y > s.scay1) {
+        return;
+    }
     let scanmsk = mode(s, 28u, 2u);
     if (scanmsk == 2u && (y & 1) == 0) {
-        return false;
+        return;
     }
     if (scanmsk == 3u && (y & 1) != 0) {
-        return false;
+        return;
     }
-    if (has(s, F_ZTE)) {
+    let ux = u32(x);
+    let uy = u32(y);
+    let z = min(at.z, s.zmax);
+    let fl = addr(s.ff, ux, uy);
+    var zl = Loc(0u, 0u, 0u);
+
+    var dst = 0u;
+    var have_dst = false;
+    if (has(s, F_DATE)) {
+        dst = read_frame(s, fl, k);
+        have_dst = true;
+        if (((dst & 0x80000000u) != 0u) != has(s, F_DATM)) {
+            return;
+        }
+    }
+
+    let zte = has(s, F_ZTE);
+    if (zte) {
         let ztst = mode(s, 8u, 2u);
         if (ztst == 0u) {
-            return false;
+            return;
         }
+        zl = addr(s.zf, ux, uy);
         if (ztst != 1u) {
-            let old = get_depth();
+            let old = load_at(zl, k) & s.zmax;
             if ((ztst == 2u && z < old) || (ztst == 3u && z <= old)) {
-                return false;
+                return;
             }
         }
     }
-    if (has(s, F_DATE)) {
-        if (((read_frame(s) & 0x80000000u) != 0u) != has(s, F_DATM)) {
-            return false;
-        }
-    }
-    return true;
-}
 
-// Set for a sprite that takes its texels one to one: the texel, with no interpolation needed.
-var<private> straight: bool = false;
-var<private> straight_x: i32 = 0;
-var<private> straight_y: i32 = 0;
-
-fn plot(s: Setup, k: u32, z: u32, at: Attr) {
     var r = i32(at.r);
     var g = i32(at.g);
     var b = i32(at.b);
     var a = i32(at.a);
     if (has(s, F_TME)) {
-        var u = 0.0;
-        var v = 0.0;
-        if (straight) {
-            // The texel is known already.
-        } else if (has(s, F_FST)) {
+        var u: f32;
+        var v: f32;
+        if (has(s, F_FST)) {
             u = at.s / 16.0;
             v = at.t / 16.0;
         } else {
@@ -849,15 +753,10 @@ fn plot(s: Setup, k: u32, z: u32, at: Attr) {
             if (q == 0.0) {
                 q = 1.0;
             }
-            u = ratio(at.s, q) * f32(1u << s.tw);
-            v = ratio(at.t, q) * f32(1u << s.th);
+            u = at.s / q * f32(1u << s.tw);
+            v = at.t / q * f32(1u << s.th);
         }
-        var t = 0u;
-        if (straight) {
-            t = fetch(s, straight_x, straight_y, k);
-        } else {
-            t = sample(s, u, v, k);
-        }
+        let t = sample(s, u, v, k);
         let tr = i32(t & 0xFFu);
         let tg = i32((t >> 8u) & 0xFFu);
         let tb = i32((t >> 16u) & 0xFFu);
@@ -962,7 +861,9 @@ fn plot(s: Setup, k: u32, z: u32, at: Attr) {
     if (write_fb) {
         let colclamp = has(s, F_COLCLAMP);
         if (has(s, F_ABE) && (!has(s, F_PABE) || (a & 0x80) != 0)) {
-            let dst = read_frame(s);
+            if (!have_dst) {
+                dst = read_frame(s, fl, k);
+            }
             let cd = vec3<i32>(i32(dst & 0xFFu), i32((dst >> 8u) & 0xFFu), i32((dst >> 16u) & 0xFFu));
             let cs = vec3<i32>(r, g, b);
             let ad = i32(dst >> 24u);
@@ -1016,31 +917,31 @@ fn plot(s: Setup, k: u32, z: u32, at: Attr) {
         if (!write_alpha) {
             mask = mask | 0xFF000000u;
         }
-        write_frame(s, u32(r) | (u32(g) << 8u) | (u32(b) << 16u) | (out_a << 24u), mask);
+        write_frame(s, fl, k, u32(r) | (u32(g) << 8u) | (u32(b) << 16u) | (out_a << 24u), mask);
     }
-    if (DEFER == 0u && write_z && has(s, F_ZTE)) {
-        set_depth(z);
+    if (write_z && zte) {
+        store(zl, k, z);
     }
 }
 
 const PRIM_WORDS: u32 = 28u;
-const SETUP_WORDS: u32 = 28u;
+const SETUP_WORDS: u32 = 25u;
 
-// Four words of a primitive at once: far cheaper than one by one. Its offset is a multiple of four words.
-fn quad(p: u32, i: u32) -> vec4<u32> {
-    let w = p + i * 4u;
-    return vec4<u32>(data[w], data[w + 1u], data[w + 2u], data[w + 3u]);
+fn fat(i: u32) -> f32 {
+    return bitcast<f32>(data[i]);
 }
 
-fn colour(c: u32) -> vec4<f32> {
+fn vertex_attr(p: u32, n: u32) -> vec4<f32> {
+    let c = data[p + 12u + n];
     return vec4<f32>(f32(c & 0xFFu), f32((c >> 8u) & 0xFFu), f32((c >> 16u) & 0xFFu), f32(c >> 24u));
 }
 
-fn coords(s: u32, t: u32, q: u32, fog: u32) -> vec4<f32> {
-    return vec4<f32>(bitcast<f32>(s), bitcast<f32>(t), bitcast<f32>(q), f32(fog & 0xFFu));
+fn vertex_tex(p: u32, n: u32) -> vec4<f32> {
+    return vec4<f32>(fat(p + 15u + n * 3u), fat(p + 16u + n * 3u), fat(p + 17u + n * 3u), f32((data[p + 11u] >> (n * 8u)) & 0xFFu));
 }
 
-fn z_at(z0: u32, d: f32) -> u32 {
+fn z_at(p: u32, d: f32) -> u32 {
+    let z0 = data[p + 24u];
     let step = floor(d);
     if (step >= 0.0) {
         return z0 + u32(min(step, f32(0xFFFFFFFFu - z0)));
@@ -1048,90 +949,86 @@ fn z_at(z0: u32, d: f32) -> u32 {
     return z0 - u32(min(-step, f32(z0)));
 }
 
-// a * b - c * d with both products rounded. Two triangles sharing an edge then agree on every pixel of it; a GPU that
-// fuses one product into the subtraction would leave holes or draw pixels twice.
-fn cross2(a: f32, b: f32, c: f32, d: f32) -> f32 {
-    return a * b - c * d;
-}
-
-fn ratio(a: f32, b: f32) -> f32 {
-    return a / b;
-}
-
 fn edge_in(w: f32, inclusive: u32) -> bool {
     return w > 0.0 || (w == 0.0 && inclusive != 0u);
 }
 
-// Loading a setup is the costly part of a primitive that covers nothing here, so it waits until a pixel is hit.
-var<private> cur: Setup;
-var<private> cur_at: u32 = 0xFFFFFFFFu;
-
-fn need_setup(at: u32) {
-    if (at != cur_at) {
-        cur = load_setup(at);
-        cur_at = at;
-    }
-}
-
-// What a primitive that covers the pixel and passes its tests leaves for colouring it: depth, and the place within it.
-var<private> hit_z: u32 = 0u;
-var<private> hit_a: f32 = 0.0;
-var<private> hit_b: f32 = 0.0;
-// The few words of a setup that the tests need.
-var<private> look: Setup;
-
-fn look_at(at: u32) {
-    look.flags = data[at];
-    look.fpsm = data[at + 3u];
-    look.modes = data[at + 7u];
-}
-
-fn cover(p: u32, kind_word: u32, setup_at: u32, x: i32, y: i32, px: f32, py: f32) -> bool {
-    let kind = kind_word;
-    // Words 4 to 11 and 24 to 27; the colours and coordinates between them wait until a pixel is known to be drawn.
-    let e = quad(p, 1u);
-    let g = quad(p, 2u);
-    let d = quad(p, 6u);
-    var z = d.x;
+fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
+    let kind = data[p + 1u];
+    var at: Attr;
     switch kind {
         case 0u {
-            let x0 = bitcast<f32>(e.x);
-            let y0 = bitcast<f32>(e.y);
-            let x1 = bitcast<f32>(e.z);
-            let y1 = bitcast<f32>(e.w);
-            let x2 = bitcast<f32>(g.x);
-            let y2 = bitcast<f32>(g.y);
-            let inv = bitcast<f32>(g.z);
-            let w0 = cross2(x1 - px, y2 - py, x2 - px, y1 - py) * inv;
-            let w1 = cross2(x2 - px, y0 - py, x0 - px, y2 - py) * inv;
-            let c2 = cross2(x0 - px, y1 - py, x1 - px, y0 - py) * inv;
-            let inclusive = d.w;
+            let x0 = fat(p + 4u);
+            let y0 = fat(p + 5u);
+            let x1 = fat(p + 6u);
+            let y1 = fat(p + 7u);
+            let x2 = fat(p + 8u);
+            let y2 = fat(p + 9u);
+            let inv = fat(p + 10u);
+            let w0 = ((x1 - px) * (y2 - py) - (x2 - px) * (y1 - py)) * inv;
+            let w1 = ((x2 - px) * (y0 - py) - (x0 - px) * (y2 - py)) * inv;
+            let c2 = ((x0 - px) * (y1 - py) - (x1 - px) * (y0 - py)) * inv;
+            let inclusive = data[p + 27u];
             if (!edge_in(w0, inclusive & 1u) || !edge_in(w1, inclusive & 2u) || !edge_in(c2, inclusive & 4u)) {
-                return false;
+                return;
             }
             let w2 = 1.0 - w0 - w1;
-            let dz = bitcast<f32>(d.y) * w1 + bitcast<f32>(d.z) * w2;
-            z = z_at(d.x, dz);
-            hit_a = w0;
-            hit_b = w1;
+            let c = vertex_attr(p, 0u) * w0 + vertex_attr(p, 1u) * w1 + vertex_attr(p, 2u) * w2;
+            let t = vertex_tex(p, 0u) * w0 + vertex_tex(p, 1u) * w1 + vertex_tex(p, 2u) * w2;
+            at = Attr(c.x, c.y, c.z, c.w, t.x, t.y, t.z, t.w, z_at(p, fat(p + 25u) * w1 + fat(p + 26u) * w2));
         }
         case 1u {
-            let x0 = bitcast<f32>(e.x);
-            let y0 = bitcast<f32>(e.y);
-            let dx = bitcast<f32>(e.z);
-            let dy = bitcast<f32>(e.w);
+            let x0 = fat(p + 4u);
+            let y0 = fat(p + 5u);
+            let dx = fat(p + 6u);
+            let dy = fat(p + 7u);
+            let a = vertex_tex(p, 0u);
+            let b = vertex_tex(p, 1u);
+            var du = b.x - a.x;
+            var dv = b.y - a.y;
+            if (has(s, F_FST)) {
+                du = du / 16.0;
+                dv = dv / 16.0;
+            } else {
+                var q = b.z;
+                if (q == 0.0) {
+                    q = 1.0;
+                }
+                du = du / q * f32(1u << s.tw);
+                dv = dv / q * f32(1u << s.th);
+            }
+            var ux = px;
+            var uy = py;
+            let direct = s.tpsm == 0x00u || s.tpsm == 0x01u || s.tpsm == 0x02u || s.tpsm == 0x0Au || s.tpsm >= 0x30u;
+            let point = has(s, F_TME) && (!has(s, F_BILINEAR) || direct);
+            if (point && abs(du) >= abs(dx) * 0.999) {
+                ux = f32(x);
+            }
+            if (point && abs(dv) >= abs(dy) * 0.999) {
+                uy = f32(y);
+            }
             let cx = f32(x);
             let cy = f32(y);
             if (SCALE > 1u && (cx < min(x0, x0 + dx) || cx >= max(x0, x0 + dx) || cy < min(y0, y0 + dy) || cy >= max(y0, y0 + dy))) {
-                return false;
+                return;
             }
+            var tx = 0.0;
+            var ty = 0.0;
+            if (dx != 0.0) {
+                tx = (ux - x0) / dx;
+            }
+            if (dy != 0.0) {
+                ty = (uy - y0) / dy;
+            }
+            let c = vertex_attr(p, 1u);
+            at = Attr(c.x, c.y, c.z, c.w, a.x + (b.x - a.x) * tx, a.y + (b.y - a.y) * ty, b.z, b.w, data[p + 24u]);
         }
         case 2u {
-            let x0 = bitcast<f32>(e.x);
-            let y0 = bitcast<f32>(e.y);
-            let x1 = bitcast<f32>(e.z);
-            let y1 = bitcast<f32>(e.w);
-            let steps = i32(g.x);
+            let x0 = fat(p + 4u);
+            let y0 = fat(p + 5u);
+            let x1 = fat(p + 6u);
+            let y1 = fat(p + 7u);
+            let steps = i32(data[p + 8u]);
             let count = max(steps, 1);
             var guess = 0;
             if (abs(x1 - x0) >= abs(y1 - y0)) {
@@ -1155,108 +1052,26 @@ fn cover(p: u32, kind_word: u32, setup_at: u32, x: i32, y: i32, px: f32, py: f32
                 }
             }
             if (hit < 0) {
-                return false;
+                return;
             }
             var t = 0.0;
             if (steps != 0) {
                 t = f32(hit) / f32(steps);
             }
-            z = z_at(d.x, bitcast<f32>(d.y) * t);
-            hit_a = t;
+            let c = vertex_attr(p, 0u) * (1.0 - t) + vertex_attr(p, 1u) * t;
+            let tex = vertex_tex(p, 0u) * (1.0 - t) + vertex_tex(p, 1u) * t;
+            at = Attr(c.x, c.y, c.z, c.w, tex.x, tex.y, tex.z, tex.w, z_at(p, fat(p + 25u) * t));
         }
         default {
-            if (x != i32(e.x) || y != i32(e.y)) {
-                return false;
+            if (x != i32(data[p + 4u]) || y != i32(data[p + 5u])) {
+                return;
             }
+            let c = vertex_attr(p, 0u);
+            let t = vertex_tex(p, 0u);
+            at = Attr(c.x, c.y, c.z, c.w, t.x, t.y, t.z, t.w, data[p + 24u]);
         }
     }
-    hit_z = min(z, depth_at.mask);
-    look_at(setup_at);
-    return visible(look, y, hit_z);
-}
-
-fn shade(p: u32, kind_word: u32, setup_at: u32, x: i32, y: i32, k: u32, px: f32, py: f32, z: u32, along_a: f32, along_b: f32) {
-    let kind = kind_word;
-    need_setup(setup_at);
-    let e = quad(p, 1u);
-    let g = quad(p, 2u);
-    let q3 = quad(p, 3u);
-    straight = SCALE == 1u && kind == 1u && g.x != 0u;
-    if (straight) {
-        straight_x = x + i32(g.y);
-        straight_y = y + i32(g.z);
-        let c = colour(q3.y);
-        plot(cur, k, z, Attr(c.x, c.y, c.z, c.w, 0.0, 0.0, 1.0, f32((g.w >> 8u) & 0xFFu)));
-        return;
-    }
-    let q4 = quad(p, 4u);
-    let q5 = quad(p, 5u);
-    var at: Attr;
-    switch kind {
-        case 0u {
-            let w0 = along_a;
-            let w1 = along_b;
-            let w2 = 1.0 - w0 - w1;
-            let c = colour(q3.x) * w0 + colour(q3.y) * w1 + colour(q3.z) * w2;
-            let t = coords(q3.w, q4.x, q4.y, g.w) * w0 + coords(q4.z, q4.w, q5.x, g.w >> 8u) * w1 + coords(q5.y, q5.z, q5.w, g.w >> 16u) * w2;
-            at = Attr(c.x, c.y, c.z, c.w, t.x, t.y, t.z, t.w);
-        }
-        case 1u {
-            let x0 = bitcast<f32>(e.x);
-            let y0 = bitcast<f32>(e.y);
-            let dx = bitcast<f32>(e.z);
-            let dy = bitcast<f32>(e.w);
-            let a = coords(q3.w, q4.x, q4.y, g.w);
-            let b = coords(q4.z, q4.w, q5.x, g.w >> 8u);
-            var du = b.x - a.x;
-            var dv = b.y - a.y;
-            if (has(cur, F_FST)) {
-                du = du / 16.0;
-                dv = dv / 16.0;
-            } else {
-                var q = b.z;
-                if (q == 0.0) {
-                    q = 1.0;
-                }
-                du = du / q * f32(1u << cur.tw);
-                dv = dv / q * f32(1u << cur.th);
-            }
-            var ux = px;
-            var uy = py;
-            let direct = cur.tpsm == 0x00u || cur.tpsm == 0x01u || cur.tpsm == 0x02u || cur.tpsm == 0x0Au || cur.tpsm >= 0x30u;
-            let point = has(cur, F_TME) && (!has(cur, F_BILINEAR) || direct);
-            if (point && abs(du) >= abs(dx) * 0.999) {
-                ux = f32(x);
-            }
-            if (point && abs(dv) >= abs(dy) * 0.999) {
-                uy = f32(y);
-            }
-            var tx = 0.0;
-            var ty = 0.0;
-            if (dx != 0.0) {
-                tx = ratio(ux - x0, dx);
-            }
-            if (dy != 0.0) {
-                ty = ratio(uy - y0, dy);
-            }
-            let c = colour(q3.y);
-            let su = a.x + (b.x - a.x) * tx;
-            let sv = a.y + (b.y - a.y) * ty;
-            at = Attr(c.x, c.y, c.z, c.w, su, sv, b.z, b.w);
-        }
-        case 2u {
-            let t = along_a;
-            let c = colour(q3.x) * (1.0 - t) + colour(q3.y) * t;
-            let tex = coords(q3.w, q4.x, q4.y, g.w) * (1.0 - t) + coords(q4.z, q4.w, q5.x, g.w >> 8u) * t;
-            at = Attr(c.x, c.y, c.z, c.w, tex.x, tex.y, tex.z, tex.w);
-        }
-        default {
-            let c = colour(q3.x);
-            let t = coords(q3.w, q4.x, q4.y, g.w);
-            at = Attr(c.x, c.y, c.z, c.w, t.x, t.y, t.z, t.w);
-        }
-    }
-    plot(cur, k, z, at);
+    plot(s, x, y, k, at);
 }
 
 @compute @workgroup_size(64)
@@ -1273,17 +1088,13 @@ fn decode(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn snapshot(@builtin(global_invocation_id) gid: vec3<u32>) {
-    // Sixteen words per invocation; the CPU side keeps every range a multiple of that.
-    let i = (gid.x + gid.y * 64u * 1024u) * 16u;
+    let i = gid.x + gid.y * 64u * 1024u;
     if (i >= prm(1u)) {
         return;
     }
     let run = prm(3u) * SCALE * SCALE;
     let at = (i / run) * prm(2u) * SCALE * SCALE + i % run;
-    let base = prm(0u) * SCALE * SCALE + at;
-    for (var n = 0u; n < 16u; n = n + 1u) {
-        scratch[at + n] = atomicLoad(&vram[base + n]);
-    }
+    scratch[at] = atomicLoad(&vram[prm(0u) * SCALE * SCALE + at]);
 }
 
 @compute @workgroup_size(64)
@@ -1296,41 +1107,22 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(16, 16)
-fn raster(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+fn raster(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let index = wid.x + wid.y * 1024u;
     if (index >= prm(3u)) {
         return;
     }
-    var tile = prm(0u) + index * 2u;
-    var list_from = 1u;
-    var list_to = 3u;
-    // Tiles full of small primitives have a list for each of their eight 8x4 blocks.
-    if (prm(15u) != 0u) {
-        tile = prm(0u) + index * 10u;
-        list_from = 1u + (li >> 5u);
-        list_to = list_from + 1u;
-    }
+    let tile = prm(0u) + index * 2u;
     let origin = data[tile];
-    // Neighbours in the index run together, 32 at a time on the Switch: blocks of 8x4 miss more primitives as a whole
-    // than the 16x2 strips of the plain order.
-    let sx = (origin & 0xFFFFu) * 16u + (li & 7u) + ((li >> 2u) & 8u);
-    let sy = (origin >> 16u) * 16u + ((li >> 3u) & 3u) + ((li >> 6u) << 2u);
-    var x = i32(sx / SCALE);
-    var y = i32(sy / SCALE);
-    var k = (sy % SCALE) * SCALE + sx % SCALE;
-    var px = f32(x) + f32(sx % SCALE) / f32(SCALE);
-    var py = f32(y) + f32(sy % SCALE) / f32(SCALE);
-    if (HALVES != 0u) {
-        x = i32(sx * 2u / 3u);
-        y = i32(sy * 2u / 3u);
-        k = ((sy % 3u) & 1u) * 2u + ((sx % 3u) & 1u);
-        px = f32(sx) / 1.5;
-        py = f32(sy) / 1.5;
-        put_wide = u32(sx % 3u == 2u);
-        put_tall = u32(sy % 3u == 2u);
-    }
-    let first = data[tile + list_from];
-    let count = data[tile + list_to] - first;
+    let sx = (origin & 0xFFFFu) * 16u + lid.x;
+    let sy = (origin >> 16u) * 16u + lid.y;
+    let x = i32(sx / SCALE);
+    let y = i32(sy / SCALE);
+    let k = (sy % SCALE) * SCALE + sx % SCALE;
+    let px = f32(x) + f32(sx % SCALE) / f32(SCALE);
+    let py = f32(y) + f32(sy % SCALE) / f32(SCALE);
+    let first = data[tile + 1u];
+    let count = data[tile + 3u] - first;
     let lists = prm(4u);
     let prims = prm(1u);
     let setups = prm(2u);
@@ -1338,51 +1130,21 @@ fn raster(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
     snapshot_hi = prm(6u);
     snapshot_stride = max(prm(7u), 1u);
     snapshot_run = prm(8u);
-    snapshot_inverse = 1.0 / f32(snapshot_stride);
-    let frame_format = fmt_of(prm(9u), prm(10u), prm(11u));
-    let depth_format = fmt_of(prm(12u), prm(13u), prm(11u));
-    frame_at = addr(frame_format, u32(x), u32(y));
-    if (prm(9u) == PSMCT24) {
-        frame_at.mask = 0xFFFFFFFFu;
-    }
-    depth_at = addr(depth_format, u32(x), u32(y));
-    sample_at = k;
-    keep_nothing = prm(14u) != 0u;
-    var last_p = 0xFFFFFFFFu;
-    var last_kind = 0u;
-    var last_setup = 0u;
-    var last_z = 0u;
-    var last_a = 0.0;
-    var last_b = 0.0;
+    var last_setup = 0xFFFFFFFFu;
+    var s: Setup;
     for (var i = 0u; i < count; i = i + 1u) {
         let h = first + i;
         let p = prims + ((data[lists + (h >> 1u)] >> ((h & 1u) * 16u)) & 0xFFFFu) * PRIM_WORDS;
-        let head = quad(p, 0u);
-        let lo = head.z;
-        let hi = head.w;
+        let si = data[p];
+        if (si != last_setup) {
+            s = load_setup(setups + si * SETUP_WORDS);
+            last_setup = si;
+        }
+        let lo = data[p + 2u];
+        let hi = data[p + 3u];
         if (x < i32(lo & 0xFFFFu) || y < i32(lo >> 16u) || x > i32(hi & 0xFFFFu) || y > i32(hi >> 16u)) {
             continue;
         }
-        let setup_at = setups + head.x * SETUP_WORDS;
-        if (!cover(p, head.y, setup_at, x, y, px, py)) {
-            continue;
-        }
-        if (DEFER == 0u) {
-            shade(p, head.y, setup_at, x, y, k, px, py, hit_z, hit_a, hit_b);
-        } else {
-            if (has(look, F_ZTE) && !has(look, F_ZMSK)) {
-                set_depth(hit_z);
-            }
-            last_p = p;
-            last_kind = head.y;
-            last_setup = setup_at;
-            last_z = hit_z;
-            last_a = hit_a;
-            last_b = hit_b;
-        }
+        shade_at(p, s, x, y, k, px, py);
     }
-    if (DEFER != 0u && last_p != 0xFFFFFFFFu) {
-        shade(last_p, last_kind, last_setup, x, y, k, px, py, last_z, last_a, last_b);
-    }
-    write_kept();
 }

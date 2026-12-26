@@ -651,12 +651,15 @@ int main(int argc, char **argv) {
         if (e.path().extension() != ".bin") continue;
         unsigned long long key = 0;
         unsigned entry = 0;
-        if (std::sscanf(e.path().stem().string().c_str(), "%llx_%x", &key, &entry) != 2) continue;
+        // <key>_<entry> was recorded while the game ran, mpg<place>_<entry> was found in its executable
+        const bool found = std::sscanf(e.path().stem().string().c_str(), "mpg%*x_%x", &entry) == 1;
+        if (!found && std::sscanf(e.path().stem().string().c_str(), "%llx_%x", &key, &entry) != 2) continue;
         std::ifstream f(e.path(), std::ios::binary);
         Program p{key, entry, std::vector<std::uint8_t>(kMask + 1)};
         f.read(reinterpret_cast<char *>(p.code.data()), static_cast<std::streamsize>(p.code.size()));
         const auto pcs = ps2::vu::reachable(p.code.data(), kMask, entry);
-        if (ps2::vu::program_key(p.code.data(), pcs, entry) != key) {
+        if (found) p.key = ps2::vu::program_key(p.code.data(), pcs, entry);
+        if (!found && ps2::vu::program_key(p.code.data(), pcs, entry) != key) {
             std::fprintf(stderr, "%s: key mismatch, skipped\n", e.path().filename().c_str());
             continue;
         }
@@ -664,7 +667,7 @@ int main(int argc, char **argv) {
         programs.push_back(std::move(p));
     }
     std::set<std::uint64_t> keys;
-    for (const Program &p : programs) keys.insert(p.key);
+    std::erase_if(programs, [&](const Program &p) { return !keys.insert(p.key).second; });
     const std::size_t recorded = programs.size();
     for (std::size_t i = 0; i < recorded; ++i) {
         std::set<std::uint32_t> targets;

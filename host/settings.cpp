@@ -1,8 +1,5 @@
 #include "settings.hpp"
 
-#ifdef PS2_GPU_GL
-#include "ps2/gl_host.hpp"
-#endif
 #include "ps2/system.hpp"
 
 #include <cctype>
@@ -21,7 +18,9 @@ const char kDefaults[] =
     "; 1 = 16:9 picture (1280x720), 0 = original 4:3\n"
     "widescreen=1\n"
     "\n"
-    "; gpu, or cpu for the slow software renderer (always scale 1)\n"
+    "; gpu:   the fastest; small differences from the PlayStation 2 picture are possible\n"
+    "; exact: every pixel as the PlayStation 2 draws it, much slower\n"
+    "; cpu:   very slow software renderer, always scale 1\n"
     "renderer=gpu\n"
     "\n"
     "; GPU clock of the Switch in handheld mode, MHz: 460 is faster, 307 (the usual one) saves battery\n"
@@ -72,7 +71,7 @@ void load_settings(const std::string &path) {
             } else if (key == "handheld_gpu") {
                 g_handheld_gpu = std::atoi(value.c_str()) >= 460 ? 460 : 307;
             } else if (key == "renderer") {
-                renderer = value == "cpu" ? "cpu" : "gpu";
+                renderer = value == "cpu" || value == "exact" ? value : "gpu";
             }
         }
         std::fclose(f);
@@ -81,15 +80,15 @@ void load_settings(const std::string &path) {
         std::fclose(out);
     }
     set_env("PS2_SCALE", scale.c_str());
-    set_env("PS2_GS", renderer.c_str());
-    // For tracking down wrong pictures: 1 keeps the general shader, 2 reads textures directly, 4 gives
-    // tiles one list of primitives instead of eight; add them up for several. All are slower.
-    if (debug & 1) set_env("PS2_GL_SPECIALISE", "0");
+    set_env("PS2_GS", renderer == "cpu" ? "cpu" : "gpu");
+    ps2::g_options.hardware = renderer != "exact";
+    // For tracking down wrong pictures: 1 keeps the general shaders, 2 reads textures directly, 4 leaves
+    // everything that reads the frame to compute shaders; add them up for several. All are slower.
+    if (debug & 1) set_env("PS2_FAST_SHADERS", "0");
     if (debug & 2) set_env("PS2_DECODE", "0");
-    if (debug & 4) set_env("PS2_GL_DENSE", "0");
+    if (debug & 4) set_env("PS2_NO_FEEDBACK", "1");
     ps2::g_options.widescreen = wide;
-#ifdef PS2_GPU_GL
-    ps2::g_gl_host.shader_list = path.substr(0, path.find_last_of("/\\") + 1) + "shaders3.txt"; // the first list was for batches that were not split yet
-#endif
+    ps2::g_options.game_wide = wide; // the whole frame fills the 16:9 screen
+    ps2::g_options.shader_list = path.substr(0, path.find_last_of("/\\") + 1) + "shaders4.txt"; // earlier lists were for the compute renderer
     std::fprintf(stderr, "[settings] %s: scale=%s widescreen=%d renderer=%s debug=%d\n", path.c_str(), scale.c_str(), wide ? 1 : 0, renderer.c_str(), debug);
 }

@@ -4,6 +4,7 @@
 #include "gif.hpp"
 #include "queue.hpp"
 #include "raster.hpp"
+#include "../dmac.hpp"
 #include "../hw.hpp"
 #ifdef PS2_GPU
 #include "gpu/gpu.hpp"
@@ -359,8 +360,8 @@ void init() {
     built = true;
 #ifdef PS2_GPU
     const char *backend = std::getenv("PS2_GS");
-    const gpu::Mode wanted = !backend || std::strcmp(backend, "gpu") == 0 ? gpu::Mode::primary : std::strcmp(backend, "both") == 0 ? gpu::Mode::mirror : gpu::Mode::off;
-    if (wanted != gpu::Mode::off && !gpu::init(wanted)) std::fprintf(stderr, "[gs] WebGPU unavailable, using the software renderer\n");
+    const gpu::Mode wanted = g_options.software && !backend ? gpu::Mode::off : !backend || std::strcmp(backend, "gpu") == 0 ? gpu::Mode::primary : std::strcmp(backend, "both") == 0 ? gpu::Mode::mirror : gpu::Mode::off;
+    if (wanted != gpu::Mode::off && !gpu::init(wanted)) std::fprintf(stderr, "[gs] GPU renderer unavailable, using the software renderer\n");
 #endif
 }
 
@@ -589,7 +590,7 @@ void kick(bool draw) {
 #ifdef PS2_GPU
         if (gpu_on()) gpu::draw(s, s.queue, needed);
 #endif
-        capture::prim(s, needed);
+        if (!capture::g_done) capture::prim(s, needed);
         ++g_primitives;
     }
     switch (prim) {
@@ -799,6 +800,38 @@ void write_packed(std::uint32_t reg, const Reg128 &q) {
     }
 }
 
+void write_packed_run(std::uint64_t regs, std::uint32_t nreg, std::uint32_t &reg, std::uint32_t &loop, const std::uint8_t *data, std::uint32_t qwords) {
+    State &s = g_state;
+    static const bool traced = std::getenv("PS2_TRACE_GSSEQ") != nullptr;
+    std::uint32_t at = reg, loops = loop;
+    for (std::uint32_t i = 0; i < qwords; ++i, data += 16) {
+        Reg128 q;
+        std::memcpy(&q, data, 16);
+        const std::uint32_t id = static_cast<std::uint32_t>(regs >> (at * 4)) & 0xFu;
+        if (++at >= nreg) {
+            at = 0;
+            ++loops;
+        }
+        if (id == 1 && !traced) {
+            std::uint32_t qbits;
+            std::memcpy(&qbits, &s.q, 4);
+            s.rgbaq = (q.w[0] & 0xFFu) | ((q.w[1] & 0xFFu) << 8) | ((q.w[2] & 0xFFu) << 16) | ((q.w[3] & 0xFFu) << 24) | (static_cast<std::uint64_t>(qbits) << 32);
+        } else if (id == 2 && !traced) {
+            s.st = q.d[0];
+            std::memcpy(&s.q, &q.w[2], 4);
+        } else if ((id == 4 || id == 5) && !traced) {
+            const bool draw = !((q.w[3] >> 15) & 1u);
+            ++g_writes[draw ? id : id + 8];
+            if (id == 4) vertex(q.w[0] & 0xFFFFu, q.w[1] & 0xFFFFu, (q.w[2] >> 4) & 0xFFFFFFu, static_cast<std::uint8_t>(q.w[3] >> 4), draw);
+            else vertex(q.w[0] & 0xFFFFu, q.w[1] & 0xFFFFu, q.w[2], static_cast<std::uint8_t>(s.fog >> 56), draw);
+        } else {
+            write_packed(id, q);
+        }
+    }
+    reg = at;
+    loop = loops;
+}
+
 void write_image(const std::uint8_t *data, std::uint32_t qwords) { feed_image(data, static_cast<std::size_t>(qwords) * 16); }
 
 std::atomic<std::uint32_t> g_downloads{0};
@@ -995,6 +1028,9 @@ std::uint32_t shown_lines(std::uint32_t dh, std::uint32_t dy, std::uint64_t smod
 
 DisplayRegs display_regs() { return DisplayRegs{g_pmode, g_smode2, {g_dispfb[0], g_dispfb[1]}, {g_display[0], g_display[1]}}; }
 
+// Screens the emulation has finished and the render thread has not reached yet.
+std::atomic<std::uint32_t> g_posted_presents{0}, g_presented{0};
+
 bool present() { return present(display_regs()); }
 
 bool present(const DisplayRegs &r) {
@@ -1007,8 +1043,8 @@ bool present(const DisplayRegs &r) {
     const std::uint32_t width = ((static_cast<std::uint32_t>(disp >> 32) & 0xFFFu) + 1) / magh, height = shown_lines((static_cast<std::uint32_t>(disp >> 44) & 0x7FFu) + 1, static_cast<std::uint32_t>(disp >> 12) & 0x7FFu, r.smode2) / magv;
     if (!width || !height || width > 2048 || height > 2048) return true;
     const gpu::DisplaySource src{(static_cast<std::uint32_t>(fb) & 0x1FFu) * 32, static_cast<std::uint32_t>(fb >> 9) & 0x3Fu, static_cast<std::uint32_t>(fb >> 15) & 0x1Fu,
-                                 static_cast<std::uint32_t>(fb >> 32) & 0x7FFu, static_cast<std::uint32_t>(fb >> 43) & 0x7FFu, width, height, (r.smode2 & 3u) == 3u};
-    return gpu::present(src);
+                                 static_cast<std::uint32_t>(fb >> 32) & 0x7FFu, static_cast<std::uint32_t>(fb >> 43) & 0x7FFu, width, height, (r.smode2 & 3u) == 3u ? 1u : 0u};
+    return gpu::present(src, g_posted_presents.load() - g_presented.load() > 1);
 #else
     return false;
 #endif
@@ -1081,7 +1117,7 @@ bool copy_frame(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uin
         const std::uint32_t w = ((static_cast<std::uint32_t>(disp >> 32) & 0xFFFu) + 1) / magh, h = ((static_cast<std::uint32_t>(disp >> 44) & 0x7FFu) + 1) / magv;
         if (!w || !h || w > 2048 || h > 2048) return false;
         const gpu::DisplaySource src{(static_cast<std::uint32_t>(fb) & 0x1FFu) * 32, static_cast<std::uint32_t>(fb >> 9) & 0x3Fu, static_cast<std::uint32_t>(fb >> 15) & 0x1Fu,
-                                     static_cast<std::uint32_t>(fb >> 32) & 0x7FFu, static_cast<std::uint32_t>(fb >> 43) & 0x7FFu, w, h, (r.smode2 & 3u) == 3u};
+                                     static_cast<std::uint32_t>(fb >> 32) & 0x7FFu, static_cast<std::uint32_t>(fb >> 43) & 0x7FFu, w, h, (r.smode2 & 3u) == 3u ? 1u : 0u};
         got = gpu::display_async(src, rgba, width, height);
     } else
 #endif
@@ -1101,8 +1137,6 @@ bool copy_frame(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uin
     return true;
 }
 
-std::atomic<std::uint32_t> g_presented{0};
-std::uint32_t g_posted_presents = 0;
 
 void flush_and_wait() {
 #ifdef PS2_GPU
@@ -1134,7 +1168,12 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
         if (!(n & 7u) && std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() > budget_ms) return Rendered::busy;
         bool presented = false;
         switch (h.type) {
-        case queue::kGif: gif::render(static_cast<int>(h.arg0), payload, h.arg1); break;
+        case queue::kGif: {
+            const std::uint64_t from = queue::ticks();
+            gif::render(static_cast<int>(h.arg0), payload, h.arg1);
+            queue::add_ticks(queue::Part::Packets, queue::ticks() - from);
+            break;
+        }
         case queue::kGifReset: gif::render_reset(); break;
         case queue::kReset: render_reset(); break;
         case queue::kSoftReset: soft_reset(); break;

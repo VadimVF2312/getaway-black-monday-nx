@@ -71,8 +71,23 @@ if(WIN32)
     target_compile_definitions(ps2runtime PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
 endif()
 
+option(PS2_GL "Draw with OpenGL compute shaders" ON)
+if(PS2_GL AND NOT EMSCRIPTEN)
+    foreach(shader gs blit)
+        string(REPLACE "gs" "kGsShader" name "${shader}")
+        string(REPLACE "blit" "kBlitShader" name "${name}")
+        set(out "${CMAKE_BINARY_DIR}/${shader}_glsl.cpp")
+        add_custom_command(OUTPUT "${out}"
+            COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/${shader}.glsl -DOUT=${out} -DNAME=${name} -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
+            DEPENDS runtime/src/gs/gpu/${shader}.glsl cmake/embed.cmake)
+        target_sources(ps2runtime PRIVATE "${out}")
+    endforeach()
+    target_sources(ps2runtime PRIVATE runtime/src/gs/gpu/gpu.cpp)
+    target_compile_definitions(ps2runtime PUBLIC PS2_GPU PS2_GL)
+endif()
+
 set(PS2_WGPU_DIR "${CMAKE_SOURCE_DIR}/third_party/wgpu-native" CACHE PATH "wgpu-native release folder")
-if(EMSCRIPTEN OR (NOT NINTENDO_SWITCH AND EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a"))
+if(EMSCRIPTEN OR (NOT PS2_GL AND NOT NINTENDO_SWITCH AND EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a"))
     set(PS2_GS_WGSL "${CMAKE_BINARY_DIR}/gs_wgsl.cpp")
     add_custom_command(OUTPUT "${PS2_GS_WGSL}"
         COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/gs.wgsl -DOUT=${PS2_GS_WGSL} -DNAME=kGsShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
@@ -93,26 +108,6 @@ if(EMSCRIPTEN OR (NOT NINTENDO_SWITCH AND EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_na
             target_link_libraries(ps2runtime PUBLIC "-framework Metal" "-framework QuartzCore" "-framework Foundation" "-framework CoreFoundation" "-framework IOKit" "-framework IOSurface" objc)
         endif()
     endif()
-endif()
-
-option(PS2_GL "Draw with OpenGL 4.3 compute shaders" ON)
-if(PS2_GL AND (NINTENDO_SWITCH OR WIN32))
-    find_package(Python3 REQUIRED COMPONENTS Interpreter)
-    set(PS2_GS_GLSL "${CMAKE_BINARY_DIR}/gs.glsl")
-    set(PS2_GS_GLSL_CPP "${CMAKE_BINARY_DIR}/gs_glsl.cpp")
-    set(PS2_BLIT_GLSL_CPP "${CMAKE_BINARY_DIR}/blit_glsl.cpp")
-    # paths are relative because the devkitPro Python does not take drive letters
-    add_custom_command(OUTPUT "${PS2_GS_GLSL_CPP}"
-        COMMAND Python3::Interpreter scripts/wgsl_to_glsl.py runtime/src/gs/gpu/gs.wgsl "${PS2_GS_GLSL}"
-        COMMAND ${CMAKE_COMMAND} -DSRC=${PS2_GS_GLSL} -DOUT=${PS2_GS_GLSL_CPP} -DNAME=kGsShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
-        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-        DEPENDS runtime/src/gs/gpu/gs.wgsl scripts/wgsl_to_glsl.py cmake/embed.cmake)
-    add_custom_command(OUTPUT "${PS2_BLIT_GLSL_CPP}"
-        COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/gl/blit.glsl -DOUT=${PS2_BLIT_GLSL_CPP} -DNAME=kBlitShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
-        DEPENDS runtime/src/gs/gpu/gl/blit.glsl cmake/embed.cmake)
-    target_sources(ps2runtime PRIVATE runtime/src/gs/gpu/gpu.cpp runtime/src/gs/gpu/gl/gl_api.cpp "${PS2_GS_GLSL_CPP}" "${PS2_BLIT_GLSL_CPP}")
-    target_compile_definitions(ps2runtime PRIVATE PS2_GPU PS2_GPU_GL)
-    set(PS2_HOST_GL ON)
 endif()
 
 if(PS2_GENERATED)
@@ -153,9 +148,6 @@ if(PS2_GENERATED)
         add_executable(ps2run host/main.cpp host/settings.cpp host/crash_switch.cpp host/window.cpp)
         target_link_libraries(ps2run PRIVATE ps2game ps2runtime)
         target_compile_definitions(ps2run PRIVATE PS2_WINDOW PS2_SWITCH)
-        if(PS2_HOST_GL)
-            target_compile_definitions(ps2run PRIVATE PS2_GPU_GL)
-        endif()
         option(PS2_SWITCH_NXLINK "Enable nxlink stdio for Switch builds" OFF)
         if(PS2_SWITCH_NXLINK)
             target_compile_definitions(ps2run PRIVATE PS2_SWITCH_NXLINK)
@@ -193,9 +185,6 @@ if(PS2_GENERATED)
     if(SDL2_FOUND AND NOT EMSCRIPTEN)
         target_sources(ps2run PRIVATE host/window.cpp)
         target_compile_definitions(ps2run PRIVATE PS2_WINDOW)
-        if(PS2_HOST_GL)
-            target_compile_definitions(ps2run PRIVATE PS2_GPU_GL)
-        endif()
         target_link_libraries(ps2run PRIVATE SDL2::SDL2)
         if(WIN32)
             get_target_property(_sdl2_dll SDL2::SDL2 IMPORTED_LOCATION)

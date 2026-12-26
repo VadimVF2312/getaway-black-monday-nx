@@ -258,7 +258,7 @@ int main(int argc, char **argv) {
     ensure_dir("sdmc:/switch/getawaybm/saves");
     // Log to SD card so issues can be diagnosed without nxlink.
     // Write an early marker with a plain file handle first (survives even if freopen fails).
-    const char *build_id = "getawaybm-switch 2026-12-26 gpu-10";
+    const char *build_id = "getawaybm-switch 2026-12-26 gpu-12";
     {
         std::FILE *bootlog = std::fopen("sdmc:/switch/getawaybm/getawaybm.log", "wb");
         if (bootlog) {
@@ -340,6 +340,17 @@ int main(int argc, char **argv) {
     ps2::g_options.disc_path = disc_path; // can be an ISO or a directory with unpacked game files
     ps2::g_options.pal = false; // GETAWAYBM (SCUS_974.08) is NTSC
     load_settings("sdmc:/switch/getawaybm/settings.ini");
+    // VU1 programs this build does not know run slowly: keep them, so that the next build can have them.
+    ps2::g_options.on_vu_program = [](const std::string &name, const std::uint8_t *code, std::size_t size) {
+        ensure_dir("sdmc:/switch/getawaybm/vu1");
+        const std::string path = "sdmc:/switch/getawaybm/vu1/" + name;
+        std::fprintf(stderr, "[vu1] unknown program %s\n", name.c_str());
+        if (file_exists(path)) return;
+        if (std::FILE *f = std::fopen(path.c_str(), "wb")) {
+            std::fwrite(code, 1, size, f);
+            std::fclose(f);
+        }
+    };
     if (!patches_path.empty()) ps2::load_patches(patches_path);
     [[maybe_unused]] bool window = true, fullscreen = true;
     for (int i = 2; i < argc; ++i) {
@@ -500,7 +511,7 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "[switch] window ok\n"); std::fflush(stderr);
 #endif
 #endif
-#if defined(PS2_WINDOW) && defined(PS2_GPU_GL)
+#if defined(PS2_WINDOW) && defined(PS2_GL)
     if (const char *backend = std::getenv("PS2_GS"); !window && !(backend && std::strcmp(backend, "cpu") == 0)) open_headless_gl();
 #endif
     register_generated_code();

@@ -1,9 +1,6 @@
 #include "window.hpp"
 
 #include "ps2/system.hpp"
-#ifdef PS2_GPU_GL
-#include "ps2/gl_host.hpp"
-#endif
 
 #include <SDL.h>
 #if !defined(__SWITCH__)
@@ -83,7 +80,7 @@ std::uint64_t g_last = 0;
 std::vector<std::uint32_t> g_pixels;
 bool g_gpu_present = false;
 
-#ifdef PS2_GPU_GL
+#ifdef PS2_GL
 SDL_GLContext g_context = nullptr;
 
 void want_gl() {
@@ -99,9 +96,13 @@ bool make_gl(SDL_Window *window, bool shown) {
         std::fprintf(stderr, "[window] no OpenGL 4.3: %s\n", SDL_GetError());
         return false;
     }
+#ifdef __SWITCH__
+    SDL_GL_SetSwapInterval(1);
+#else
     SDL_GL_SetSwapInterval(0);
-    ps2::g_gl_host.proc = [](const char *name) -> void * { return SDL_GL_GetProcAddress(name); };
-    if (shown) ps2::g_gl_host.swap = [] { SDL_GL_SwapWindow(g_window); };
+#endif
+    ps2::g_options.gl_proc = [](const char *name) -> void * { return SDL_GL_GetProcAddress(name); };
+    if (shown) ps2::g_options.gl_swap = [] { SDL_GL_SwapWindow(g_window); };
     return true;
 }
 #endif
@@ -143,16 +144,18 @@ bool create_renderer() {
 }
 
 bool attach_gpu() {
-#ifdef PS2_GPU_GL
+#ifdef PS2_GL
     if (g_context) {
         ps2::WindowTarget target;
         int w = 0, h = 0;
         SDL_GL_GetDrawableSize(g_window, &w, &h);
+        target.kind = ps2::WindowTarget::GL;
         target.width = static_cast<std::uint32_t>(w);
         target.height = static_cast<std::uint32_t>(h);
         if (ps2::attach_window(target)) return true;
         // software drawing: hand the window over to the SDL renderer
-        ps2::g_gl_host = {};
+        ps2::g_options.gl_proc = nullptr;
+        ps2::g_options.gl_swap = nullptr;
         SDL_GL_DeleteContext(g_context);
         g_context = nullptr;
     }
@@ -411,7 +414,10 @@ double resident_mb() {
 #endif
 }
 
+std::atomic<std::uint32_t> g_shown{0};
+
 void show_speed() {
+    g_shown.fetch_add(1, std::memory_order_relaxed);
     static std::uint64_t start = 0, frames = 0;
     static double cpu_start = 0.0, gpu_start = 0.0, emu_start = 0.0, vu_start = 0.0, gs_start = 0.0;
     static std::uint64_t interpreted_start = 0;
@@ -465,7 +471,7 @@ void queue_audio(const std::int16_t *samples, std::size_t frames) {
 
 }
 
-#ifdef PS2_GPU_GL
+#ifdef PS2_GL
 void open_headless_gl() {
     if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) return;
     want_gl();
@@ -483,7 +489,7 @@ bool open_window(bool fullscreen) {
 #else
     Uint32 metal = 0u;
 #endif
-#ifdef PS2_GPU_GL
+#ifdef PS2_GL
     const char *backend = std::getenv("PS2_GS");
     const bool use_gl = !backend || std::strcmp(backend, "cpu") != 0;
     if (use_gl) {
@@ -503,7 +509,7 @@ bool open_window(bool fullscreen) {
         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
         return false;
     }
-#ifdef PS2_GPU_GL
+#ifdef PS2_GL
     if (use_gl) make_gl(g_window, true);
 #endif
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
@@ -523,27 +529,33 @@ bool open_window(bool fullscreen) {
     return true;
 }
 
-#ifdef PS2_GPU_GL
+#ifdef PS2_GL
 // Runs apart from drawing and emulation, so it still reports when either of them is stuck.
 void report_speed() {
 #ifdef __SWITCH__
     use_core(2);
 #endif
-    std::uint32_t last[5] = {};
+    std::uint32_t shown = 0;
+    double last[6] = {};
     for (;;) {
         std::this_thread::sleep_for(std::chrono::seconds(5));
-        const auto &s = ps2::g_gl_stats;
-        const std::uint32_t now[5] = {s.frames, s.submits, s.dispatches, s.submit_us, s.wait_us};
-        std::uint32_t d[5];
-        for (int i = 0; i < 5; ++i) d[i] = now[i] - last[i], last[i] = now[i];
-        const std::uint32_t n = d[1] ? d[1] : 1;
-        std::fprintf(stderr, "[speed] %.1f fps, vblank %llu, per submit: %u commands, %.1f ms sending, %.1f ms waiting for the GPU; now %s, ee pc=%08X\n", d[0] / 5.0,
-                     static_cast<unsigned long long>(ps2::frame_count()), d[2] / n, d[3] / 1000.0 / n, d[4] / 1000.0 / n, s.stage.load(), ps2::ee_pc());
+        const std::uint32_t frames = g_shown.load(std::memory_order_relaxed);
+        // The emulation also waits in pace() when it is ahead: that counts as idle.
+        const double now[6] = {ps2::thread_waited_ms(0) + g_paced_ms.load(), ps2::vu_thread_idle_ms(), ps2::thread_waited_ms(2), ps2::thread_part_ms(0), ps2::thread_waited_ms(1) - ps2::vu_thread_idle_ms(), ps2::thread_part_ms(1)};
+        double d[6];
+        for (int i = 0; i < 6; ++i) d[i] = (now[i] - last[i]) / 50.0, last[i] = now[i];
+        std::fprintf(stderr, "[speed] %.1f fps, vblank %llu, idle: emulation %.0f%%, vu1 %.0f%%, drawing %.0f%%; vu1 programs %.0f%% (waiting for room %.0f%%), gs packets %.0f%%; ee pc=%08X\n", (frames - shown) / 5.0,
+                     static_cast<unsigned long long>(ps2::frame_count()), d[0], d[1], d[2], d[3], d[4], d[5], ps2::ee_pc());
+        shown = frames;
     }
 }
 #endif
 
 int run_window(const std::function<int()> &emulate) {
+#ifdef __SWITCH__
+    // Building the shaders is work for the CPU alone.
+    appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
+#endif
     ps2::init_graphics();
     g_gpu_present = attach_gpu();
     std::fprintf(stderr, "[window] %s\n", g_gpu_present ? "presenting through the GPU" : "presenting through SDL");
@@ -577,12 +589,12 @@ int run_window(const std::function<int()> &emulate) {
     // Only software drawing gains from this: the mode raises the CPU clock and drops the GPU to its lowest.
     if (g_gpu_present) {
         std::fprintf(stderr, "[switch] drawing on the GPU, normal clocks\n");
+        appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
         raise_handheld_clock();
-        ps2::g_gl_host.boost = [](bool on) { appletSetCpuBoostMode(on ? ApmCpuBoostMode_FastLoad : ApmCpuBoostMode_Normal); };
     }
     else if (const Result rc = appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad); R_FAILED(rc)) std::fprintf(stderr, "[switch] cpu boost: 0x%X\n", rc);
 #endif
-#ifdef PS2_GPU_GL
+#ifdef PS2_GL
     if (g_gpu_present) {
 #ifdef __SWITCH__
         // Not std::thread: libnx has no pthread_detach, so std::thread::detach() throws there.

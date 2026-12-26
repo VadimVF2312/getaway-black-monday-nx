@@ -42,6 +42,19 @@ struct Options {
     bool trace_threads = false;
     bool pal = true;
     bool widescreen = false;
+    // Set when the whole frame of the game is the 16:9 picture, squeezed to 4:3, so nothing of it is cut off.
+    bool game_wide = false;
+    // Samples the GPU renderer keeps for each pixel, across and down.
+    std::uint32_t samples_x = 1, samples_y = 1;
+    bool software = false;
+    // Triangles go to the GPU's rasterizer; without it compute shaders draw every pixel as the GS would.
+    bool hardware = true;
+    // Raster shaders built for the draws that keep coming back, and the file that lists them.
+    bool fast_shaders = true;
+    std::string shader_list;
+    // OpenGL context of the host, current on the thread that draws.
+    void *(*gl_proc)(const char *name) = nullptr;
+    void (*gl_swap)() = nullptr;
     bool rate_forced = false;
     std::uint64_t max_frames = 0;
     std::string misses_path;
@@ -101,7 +114,7 @@ std::uint64_t frame_count();
 bool display_frame(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height);
 
 struct WindowTarget {
-    enum Kind { X11, Wayland, Canvas, Metal } kind = X11;
+    enum Kind { X11, Wayland, Canvas, Metal, GL } kind = X11;
     void *display = nullptr;
     std::uint64_t window = 0;
     void *surface = nullptr;
@@ -119,6 +132,8 @@ void start_vu_thread();
 void run_vu_thread();
 double vu_thread_idle_ms();
 double thread_waited_ms(int role);
+// Time spent so far in VU1 programs (0) and in taking GIF packets apart, with what they draw (1).
+double thread_part_ms(int part);
 std::uint64_t vu1_interpreted_calls();
 void post_present();
 void set_present_backlog(std::uint32_t frames);
