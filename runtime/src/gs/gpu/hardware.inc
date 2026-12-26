@@ -411,6 +411,56 @@ bool split_draws(std::uint32_t prims, const std::vector<State> &states, const st
     return true;
 }
 
+// The memory a sprite really reads. A texture is often declared larger than the picture in it, and the
+// buffer that follows the picture would be stored for nothing.
+bool sprite_reads(const std::uint32_t *rec, const std::uint32_t *w, Range &out) {
+    if (rec[1] != 1) return false;
+    int from[2], to[2];
+    for (int i = 0; i < 2; ++i) {
+        const int size = 1 << (i ? w[15] >> 8 : w[15] & 0xFFu);
+        const float origin = u2f(rec[4 + i]), span = u2f(rec[6 + i]), q = u2f(rec[20]);
+        const float scale = w[0] & 16u ? 1.0f / 16.0f : static_cast<float>(size) / (q == 0.0f ? 1.0f : q);
+        const float a = u2f(rec[15 + i]), d = u2f(rec[18 + i]) - a, samples = static_cast<float>(i ? g_sy : g_sx);
+        const auto at = [&](float p) { return (a + d * (span != 0.0f ? (p - origin) / span : 0.0f)) * scale; };
+        const float one = at(static_cast<float>(i ? rec[2] >> 16 : rec[2] & 0xFFFFu)), two = at(static_cast<float>(i ? rec[3] >> 16 : rec[3] & 0xFFFFu) + (samples - 1.0f) / samples);
+        const float lo = std::min(one, two), hi = std::max(one, two);
+        if (!(lo > -4096.0f && hi < 4096.0f)) return false;
+        // Rounding may fall to either side of a whole number. With the filter the texel over there weighs nothing then.
+        constexpr float kNear = 1.0f / 512.0f;
+        if (w[0] & 16384u) {
+            from[i] = static_cast<int>(std::floor(lo - 0.5f + kNear));
+            to[i] = static_cast<int>(std::floor(hi - 0.5f - kNear)) + 1;
+        } else {
+            from[i] = static_cast<int>(std::floor(lo - kNear));
+            to[i] = static_cast<int>(std::floor(hi + kNear));
+        }
+        const std::uint32_t mode = (w[7] >> (24 + 2 * i)) & 3u, limits = w[18 + i];
+        if (mode == 3u || (mode == 0u && (from[i] < 0 || to[i] >= size))) return false;
+        const int least = mode == 2u ? static_cast<int>(limits & 0xFFFFu) : 0, most = mode == 2u ? static_cast<int>(limits >> 16) : size - 1;
+        if (least > most) return false;
+        from[i] = std::clamp(from[i], least, most);
+        to[i] = std::clamp(to[i], least, most);
+    }
+    out = region(w[12], w[13], w[14], from[0], from[1], to[0], to[1]);
+    return true;
+}
+
+// Stores what the batch is about to read. Larger batches may put whole textures into the decoded ones (plan_decodes).
+void sync_reads(std::uint32_t prims) {
+    static const bool wide = std::getenv("PS2_WIDE_READS") != nullptr;
+    static std::vector<Range> reads;
+    reads.clear();
+    bool exact = !wide && prims <= kDecodePrims;
+    for (std::uint32_t i = 0; i < prims && exact; ++i) {
+        const std::uint32_t *rec = g_batch.prims.data() + i * kPrimWords, *w = g_batch.setups.data() + rec[0] * kSetupWords;
+        if (!(w[0] & 2u) || w[24] != 0xFFFFFFFFu) continue; // untextured, or an upload that has not been to memory
+        Range r;
+        exact = sprite_reads(rec, w, r);
+        if (exact) reads.push_back(r);
+    }
+    for (const Range &r : exact ? reads : g_batch_reads) sync(r, false);
+}
+
 bool batch() {
     Batch &b = g_batch;
     if (!g_on) return false;
@@ -466,7 +516,7 @@ bool batch() {
     ++g_batches;
     explain("drawn");
 
-    for (const Range &t : g_batch_reads) sync(t, false);
+    sync_reads(prims);
     plan_decodes(prims);
     const std::uint32_t setup_offset = g_decodes.empty() ? 0u : arena_append(b.setups.data(), b.setups.size() * 4);
     for (const Decode &d : g_decodes) dispatch_linear(kDecode, d.words, push_params({setup_offset + d.setup * kSetupWords, d.offset, d.words}));
