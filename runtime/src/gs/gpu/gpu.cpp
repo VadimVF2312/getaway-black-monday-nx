@@ -25,6 +25,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 extern const char kGsShader[];
 extern const char kBlitShader[];
@@ -244,6 +245,7 @@ std::vector<Range> g_batch_reads;
 int g_tiles_per_row = 128;
 std::vector<std::uint32_t> g_tile_count(128 * 128), g_tile_fill(128 * 128);
 std::vector<std::uint32_t> g_touched;
+std::vector<std::uint32_t> g_block_fill; // eight lists per tile of a dense run
 
 WGPUStringView view(const char *s) { return WGPUStringView{s, WGPU_STRLEN}; }
 
@@ -1077,11 +1079,67 @@ void flush_batch() {
         for (std::uint32_t t : g_touched) total += g_tile_count[t];
         const std::uint32_t tiles = static_cast<std::uint32_t>(g_touched.size());
         const std::uint32_t tile_offset = static_cast<std::uint32_t>(g_arena.size());
-        const std::uint32_t list_offset = tile_offset + tiles * 2 + 2;
-        const std::uint32_t list_words = (total + 1) / 2;
-        std::uint32_t *grown = g_arena.grow(tiles * 2 + 2 + list_words);
-        if (list_words) grown[tiles * 2 + 2 + list_words - 1] = 0;
+        // Every pixel of a tile goes through the tile's whole list. Where many small primitives share a tile, each of its
+        // 8x4 blocks (the 32 pixels the Switch runs together) gets a list of its own instead.
+        static const std::uint32_t kDense = std::getenv("PS2_GL_DENSE") ? static_cast<std::uint32_t>(std::atoi(std::getenv("PS2_GL_DENSE"))) : 4u;
+        bool dense = kDense && total >= tiles * kDense;
+        // Calls visit(primitive, its first and last block column and row, span) for each span of the run.
+        const auto each_span = [&](auto &&visit) {
+            for (std::uint32_t i = from; i < to; ++i) {
+                const std::uint32_t lo = b.boxes[i * 2], hi = b.boxes[i * 2 + 1];
+                const int bx0 = static_cast<int>(shown(lo & 0xFFFFu) / 8), by0 = static_cast<int>(shown(lo >> 16) / 4);
+                const int bx1 = static_cast<int>((shown((hi & 0xFFFFu) + 1) - 1) / 8), by1 = static_cast<int>((shown((hi >> 16) + 1) - 1) / 4);
+                for (std::uint32_t k = g_span_start[i]; k < g_span_start[i + 1]; ++k) {
+                    const Span &sp = g_spans[k];
+                    visit(i, std::max(bx0, sp.tx0 * 2), std::min(bx1, sp.tx1 * 2 + 1), std::max(by0, sp.ty * 4), std::min(by1, sp.ty * 4 + 3), sp);
+                }
+            }
+        };
+        const auto each_block = [&](auto &&visit) {
+            each_span([&](std::uint32_t i, int x0, int x1, int y0, int y1, const Span &sp) {
+                const std::uint32_t *slot = g_tile_fill.data() + sp.ty * g_tiles_per_row;
+                for (int x = x0; x <= x1; ++x) {
+                    std::uint32_t *fill = g_block_fill.data() + slot[x / 2] * 8 + (x & 1);
+                    for (int y = y0; y <= y1; ++y) visit(fill[(y & 3) * 2], i);
+                }
+            });
+        };
+        std::uint32_t listed = total;
+        if (dense) {
+            // Large primitives fill most blocks of their tiles: the lists would grow and save next to nothing.
+            std::uint32_t blocks = 0;
+            each_span([&](std::uint32_t, int x0, int x1, int y0, int y1, const Span &) { blocks += static_cast<std::uint32_t>(std::max(x1 - x0 + 1, 0) * std::max(y1 - y0 + 1, 0)); });
+            dense = blocks <= total * 4;
+            if (dense) listed = blocks;
+        }
+        if (dense) {
+            for (std::uint32_t i = 0; i < tiles; ++i) g_tile_fill[g_touched[i]] = i;
+            g_block_fill.assign(tiles * 8, 0);
+            each_block([](std::uint32_t &count, std::uint32_t) { ++count; });
+        }
+        const std::uint32_t head_words = dense ? tiles * 10 : tiles * 2 + 2;
+        const std::uint32_t list_offset = tile_offset + head_words;
+        const std::uint32_t list_words = (listed + 1) / 2;
+        std::uint32_t *grown = g_arena.grow(head_words + list_words);
+        if (list_words) grown[head_words + list_words - 1] = 0;
+        auto *halves = reinterpret_cast<unsigned char *>(grown + head_words);
         std::uint32_t cursor = 0;
+        if (dense) {
+            for (std::uint32_t i = 0; i < tiles; ++i) {
+                const std::uint32_t t = g_touched[i];
+                std::uint32_t *tile = grown + i * 10;
+                tile[0] = (t % static_cast<std::uint32_t>(g_tiles_per_row)) | ((t / static_cast<std::uint32_t>(g_tiles_per_row)) << 16);
+                for (std::uint32_t n = 0; n < 8; ++n) {
+                    tile[1 + n] = cursor;
+                    cursor += std::exchange(g_block_fill[i * 8 + n], cursor);
+                }
+                tile[9] = cursor;
+            }
+            each_block([&](std::uint32_t &at, std::uint32_t i) {
+                const auto index = static_cast<std::uint16_t>(i);
+                std::memcpy(halves + 2u * at++, &index, 2);
+            });
+        } else {
         for (std::uint32_t i = 0; i < tiles; ++i) {
             const std::uint32_t t = g_touched[i];
             grown[i * 2] = (t % static_cast<std::uint32_t>(g_tiles_per_row)) | ((t / static_cast<std::uint32_t>(g_tiles_per_row)) << 16);
@@ -1091,7 +1149,6 @@ void flush_batch() {
         }
         grown[tiles * 2] = 0;
         grown[tiles * 2 + 1] = cursor;
-        auto *halves = reinterpret_cast<unsigned char *>(grown + tiles * 2 + 2);
         for (std::uint32_t i = from; i < to; ++i) {
             const auto index = static_cast<std::uint16_t>(i);
             for (std::uint32_t k = g_span_start[i]; k < g_span_start[i + 1]; ++k) {
@@ -1100,9 +1157,10 @@ void flush_batch() {
                 for (int tx = sp.tx0; tx <= sp.tx1; ++tx, ++t) std::memcpy(halves + 2u * g_tile_fill[t]++, &index, 2);
             }
         }
+        }
         for (std::uint32_t t : g_touched) g_tile_count[t] = 0;
         const std::uint32_t param = push_params({tile_offset, prim_offset, setup_offset, tiles, list_offset, snapshot_lo, snapshot_hi, snapshot_stride, snapshot_run,
-                                                 b.fpsm, b.fbp, b.fbw, b.zpsm, b.zbp, shared});
+                                                 b.fpsm, b.fbp, b.fbw, b.zpsm, b.zbp, shared, dense ? 1u : 0u});
         if (from == 0) note_raster(prims, tiles, total, snapshot);
 #ifdef PS2_GPU_GL
         if (g_sample_notes || frame_count() == trace_frame()) {
@@ -1116,7 +1174,7 @@ void flush_batch() {
             std::uint32_t differ = 0;
             for (std::size_t i = kSetupWords; i < g_run_setups.size(); ++i)
                 if (g_run_setups[i] != g_run_setups[i % kSetupWords]) differ |= 1u << (i % kSetupWords);
-            std::snprintf(text, sizeof text, " differ %X shared %u", differ, shared);
+            std::snprintf(text, sizeof text, " differ %X shared %u listed %u", differ, shared, listed);
             g_trace_notes[g_commands.size()] = note + text;
         }
 #endif
@@ -1527,7 +1585,7 @@ struct GlProfile {
     void (*end)(gl::Enum) = nullptr;
     void (*result)(gl::Uint, gl::Enum, std::uint64_t *) = nullptr;
     std::uint64_t from = ~0ull, first = 0, last = 0;
-    bool ready = false;
+    bool ready = false, open = false;
     std::chrono::steady_clock::time_point sampled{};
     double ms[kPipelines] = {};
     std::uint64_t commands[kPipelines] = {}, groups[kPipelines] = {};
@@ -1546,9 +1604,14 @@ void start_profile() {
     if (p.ready && from) p.from = std::strtoull(from, nullptr, 10);
 }
 
+void profile_pause() {
+    if (g_gl_profile.open) g_gl_profile.end(0x88BF);
+    g_gl_profile.open = false;
+}
+
 void profile_switch(int kind) {
     GlProfile &p = g_gl_profile;
-    if (!p.kinds.empty()) p.end(0x88BF);
+    profile_pause();
     if (kind < 0) {
         std::vector<std::pair<std::uint64_t, std::size_t>> order;
         for (std::size_t i = 0; i < p.kinds.size(); ++i) {
@@ -1569,6 +1632,7 @@ void profile_switch(int kind) {
         p.gen(1, &p.queries.back());
     }
     p.begin(0x88BF, p.queries[p.kinds.size()]);
+    p.open = true;
     p.kinds.push_back(kind);
 }
 
@@ -1690,7 +1754,11 @@ void submit() {
         gl::DispatchCompute(c.x, c.y, 1);
         // Decodes only read VRAM and write apart from each other, so a run of them needs one barrier at its end.
         if (c.pipeline != kDecode || i + 1 == g_commands.size() || g_commands[i + 1].pipeline != kDecode) gl::MemoryBarrier(gl::kStorageBarrier);
-        if (i % kPiece == kPiece - 1) gl::Flush();
+        if (i % kPiece == kPiece - 1) {
+            // A timer left running would count the wait between two pieces as drawing.
+            if (profiled) profile_pause(), current = kPipelines;
+            gl::Flush();
+        }
     }
     gl::MemoryBarrier(gl::kAfterShaders);
     if (profiled) {

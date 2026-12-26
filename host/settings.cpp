@@ -82,9 +82,11 @@ void load_settings(const std::string &path) {
     }
     set_env("PS2_SCALE", scale.c_str());
     set_env("PS2_GS", renderer.c_str());
-    // For tracking down wrong pictures: 1 keeps the general shader, 2 reads textures directly, 3 does both. All are slower.
+    // For tracking down wrong pictures: 1 keeps the general shader, 2 reads textures directly, 4 gives
+    // tiles one list of primitives instead of eight; add them up for several. All are slower.
     if (debug & 1) set_env("PS2_GL_SPECIALISE", "0");
     if (debug & 2) set_env("PS2_DECODE", "0");
+    if (debug & 4) set_env("PS2_GL_DENSE", "0");
     ps2::g_options.widescreen = wide;
 #ifdef PS2_GPU_GL
     ps2::g_gl_host.shader_list = path.substr(0, path.find_last_of("/\\") + 1) + "shaders3.txt"; // the first list was for batches that were not split yet

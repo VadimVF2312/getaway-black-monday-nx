@@ -1301,7 +1301,15 @@ fn raster(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
     if (index >= prm(3u)) {
         return;
     }
-    let tile = prm(0u) + index * 2u;
+    var tile = prm(0u) + index * 2u;
+    var list_from = 1u;
+    var list_to = 3u;
+    // Tiles full of small primitives have a list for each of their eight 8x4 blocks.
+    if (prm(15u) != 0u) {
+        tile = prm(0u) + index * 10u;
+        list_from = 1u + (li >> 5u);
+        list_to = list_from + 1u;
+    }
     let origin = data[tile];
     // Neighbours in the index run together, 32 at a time on the Switch: blocks of 8x4 miss more primitives as a whole
     // than the 16x2 strips of the plain order.
@@ -1321,8 +1329,8 @@ fn raster(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
         put_wide = u32(sx % 3u == 2u);
         put_tall = u32(sy % 3u == 2u);
     }
-    let first = data[tile + 1u];
-    let count = data[tile + 3u] - first;
+    let first = data[tile + list_from];
+    let count = data[tile + list_to] - first;
     let lists = prm(4u);
     let prims = prm(1u);
     let setups = prm(2u);

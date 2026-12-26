@@ -12,7 +12,7 @@ A study project that translates the PlayStation 2 game **The Getaway: Black Mond
 ## State
 
 - The PC build gets through the menus and opening into gameplay.
-- On the Switch the game runs, but gameplay was measured at 20 to 32 fps with build gpu-8. The limit is drawing on the GPU. Build gpu-9 also asks for the 460 MHz GPU clock in handheld mode (`handheld_gpu=307` in settings.ini goes back to the usual one); it has not been measured on a console yet.
+- On the Switch the game runs, but gameplay was measured at 20 to 32 fps with build gpu-8. The limit is drawing on the GPU. Build gpu-9 also asks for the 460 MHz GPU clock in handheld mode (`handheld_gpu=307` in settings.ini goes back to the usual one), and gpu-10 looks through fewer primitives per pixel where many small ones share a tile (7 to 11% less drawing time on a PC; `debug=4` in settings.ini turns it off). Neither has been measured on a console yet.
 
 ## How it works
 
