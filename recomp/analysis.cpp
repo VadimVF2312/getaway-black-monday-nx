@@ -122,8 +122,9 @@ std::vector<std::uint32_t> address_constants(const Image &image, const Program &
         if (!p.is_code(pc)) continue;
         const Insn lui = decode(*image.word(pc), pc);
         if (lui.op != Op::Lui) continue;
-        const bool saved = (lui.rt() >= 16 && lui.rt() <= 23) || lui.rt() == 30;
-        std::uint32_t stop = pc + (saved ? 1024 : 160);
+        // A function that fills a table of handlers loads the upper halves first and adds the lower ones far below:
+        // The Getaway: Black Monday has more than 160 bytes between the two.
+        std::uint32_t stop = pc + 1024;
         for (std::uint32_t next = pc + 4; next < stop && p.is_code(next); next += 4) {
             const Insn insn = decode(*image.word(next), next);
             if ((insn.op == Op::Addiu || insn.op == Op::Ori) && insn.rs() == lui.rt()) {
@@ -201,6 +202,19 @@ std::vector<std::uint32_t> frame_starts(const Image &image, std::uint32_t begin,
     return found;
 }
 
+// Code right after the end of a function, whether anything was seen to refer to it or not: short ones without a stack frame, called
+// through pointers only.
+std::vector<std::uint32_t> leaf_starts(const Image &image, std::uint32_t begin, std::uint32_t end) {
+    std::vector<std::uint32_t> found;
+    for (std::uint32_t pc = begin; pc + 8 < end; pc += 4) {
+        if (image.word(pc).value_or(0) != 0x03E00008u) continue;
+        std::uint32_t at = pc + 8;
+        while (at < end && image.word(at).value_or(1) == 0) at += 4;
+        if (at < end) found.push_back(at);
+    }
+    return found;
+}
+
 }
 
 Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entries, const std::set<std::uint32_t> &dynamic) {
@@ -233,12 +247,14 @@ Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entr
         text_end = std::max(text_end, image.text().second);
     }
 
-    for (int round = 0; round < 8; ++round) {
+    for (int round = 0; round < 32; ++round) {
         std::vector<std::uint32_t> candidates = address_constants(image, p);
         const std::vector<std::uint32_t> branches = computed_branches(image, p);
         candidates.insert(candidates.end(), branches.begin(), branches.end());
         const std::vector<std::uint32_t> frames = frame_starts(image, text_begin, text_end);
         candidates.insert(candidates.end(), frames.begin(), frames.end());
+        const std::vector<std::uint32_t> leaves = leaf_starts(image, text_begin, text_end);
+        candidates.insert(candidates.end(), leaves.begin(), leaves.end());
         for (const auto &segment : image.segments())
             for (std::size_t offset = 0; offset + 4 <= segment.bytes.size(); offset += 4)
                 candidates.push_back(*image.word(segment.address + static_cast<std::uint32_t>(offset)));
