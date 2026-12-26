@@ -471,6 +471,25 @@ PS2_VU_INLINE v4u vmuln(v4u a, v4u b) { return vout((v4f)a * (v4f)b); }
 // and comes out the same unless the accumulator is beyond 2^103 the other way.
 PS2_VU_INLINE v4u vmaddn(v4u acc, v4u a, v4u b) { return vout((v4f)acc + (v4f)a * (v4f)b); }
 PS2_VU_INLINE v4u vmsubn(v4u acc, v4u a, v4u b) { return vout((v4f)acc - (v4f)a * (v4f)b); }
+// What goes into the accumulator is clamped when it leaves it: a chain of multiply-adds is clamped once, at its end.
+PS2_VU_INLINE v4u vaddr(v4u a, v4u b) { return (v4u)((v4f)a + (v4f)b); }
+PS2_VU_INLINE v4u vsubr(v4u a, v4u b) { return (v4u)((v4f)a - (v4f)b); }
+PS2_VU_INLINE v4u vmulr(v4u a, v4u b) { return (v4u)((v4f)a * (v4f)b); }
+PS2_VU_INLINE v4u vmaddr(v4u acc, v4u a, v4u b) { return (v4u)((v4f)acc + (v4f)a * (v4f)b); }
+PS2_VU_INLINE v4u vmsubr(v4u acc, v4u a, v4u b) { return (v4u)((v4f)acc - (v4f)a * (v4f)b); }
+// Multiplied by one lane, which the processor does without spreading the lane over a register first.
+template <int L>
+PS2_VU_INLINE v4u vmull(v4u a, v4u b) {
+#if defined(__aarch64__)
+    return (v4u)vmulq_laneq_f32((float32x4_t)a, (float32x4_t)b, L);
+#else
+    return vmulr(a, vsplat(b[L]));
+#endif
+}
+template <int L>
+PS2_VU_INLINE v4u vmaddl(v4u acc, v4u a, v4u b) { return vaddr(acc, vmull<L>(a, b)); }
+template <int L>
+PS2_VU_INLINE v4u vmsubl(v4u acc, v4u a, v4u b) { return vsubr(acc, vmull<L>(a, b)); }
 PS2_VU_INLINE v4u vadd(v4u a, v4u b) { return vaddn(vfix(a), vfix(b)); }
 PS2_VU_INLINE v4u vsub(v4u a, v4u b) { return vsubn(vfix(a), vfix(b)); }
 PS2_VU_INLINE v4u vmul(v4u a, v4u b) { return vmuln(vfix(a), vfix(b)); }
@@ -502,8 +521,35 @@ PS2_VU_INLINE v4u vmin(v4u a, v4u b) {
     return (a & le) | (b & ~le);
 }
 #endif
+// With operands that need no vfix.
+PS2_VU_INLINE v4u vmaxn(v4u a, v4u b) {
+#ifdef PS2_VU_FLUSH
+    const v4u ge = (v4u)((v4f)a >= (v4f)b);
+    return (a & ge) | (b & ~ge);
+#else
+    return vmax(a, b);
+#endif
+}
+PS2_VU_INLINE v4u vminn(v4u a, v4u b) {
+#ifdef PS2_VU_FLUSH
+    const v4u le = (v4u)((v4f)a <= (v4f)b);
+    return (a & le) | (b & ~le);
+#else
+    return vmin(a, b);
+#endif
+}
 PS2_VU_INLINE v4u vabs(v4u a) { return a & 0x7FFFFFFFu; }
 PS2_VU_INLINE v4u vftoi(v4u x, int fraction) {
+#if defined(__aarch64__)
+    // The conversion saturates by itself; only a NaN would come out as zero.
+    const float32x4_t v = (float32x4_t)vfix(x);
+    switch (fraction) {
+    case 0: return (v4u)vcvtq_s32_f32(v);
+    case 4: return (v4u)vcvtq_n_s32_f32(v, 4);
+    case 12: return (v4u)vcvtq_n_s32_f32(v, 12);
+    default: return (v4u)vcvtq_n_s32_f32(v, 15);
+    }
+#endif
     const v4f f = (v4f)vfix(x) * static_cast<float>(1u << fraction);
     const v4i big = f >= 2147483648.0f;
     const v4i small = f < -2147483648.0f;
@@ -512,15 +558,13 @@ PS2_VU_INLINE v4u vftoi(v4u x, int fraction) {
     return (v4u)((t & ~out) | (big & 0x7FFFFFFF) | (small & (v4i)vsplat(0x80000000u)));
 }
 PS2_VU_INLINE v4u vitof(v4u x, int fraction) {
-    const v4i v = (v4i)x;
-    v4f f = __builtin_convertvector(v, v4f);
-    if (vany_i((v4i)(x + 0x01000000u > 0x02000000u))) {
-        const v4i big = f >= 2147483648.0f;
-        const v4i back = __builtin_convertvector((v4f)((v4i)f & ~big), v4i);
-        const v4i over = big | ((v >= 0) & (back > v)) | ((v < 0) & (back < v));
-        f = (v4f)((v4i)f + over);
-    }
-    return (v4u)(f * (1.0f / static_cast<float>(1u << fraction)));
+    // Rounds towards zero: without the bit that is half of the last place the nearest number is the one below.
+    // In a number of 25 bits or more that bit is where the highest one of a >> 24 is.
+    const v4u negative = (v4u)((v4i)x < 0), sign = x & 0x80000000u;
+    v4u a = (x ^ negative) - negative;
+    a &= ~(a >> 24);
+    const v4u f = (v4u)(__builtin_convertvector((v4i)a, v4f) * (1.0f / static_cast<float>(1u << fraction)));
+    return f | sign;
 }
 
 PS2_VU_INLINE void flags(Vu0Regs &r, const Reg128 &v, unsigned dest) {
@@ -647,6 +691,45 @@ PS2_VU_INLINE std::uint32_t clip_bits(std::uint32_t before, v4u s, std::uint32_t
     const std::uint32_t f = all[0] | all[1] | all[2] | all[3];
 #endif
     return ((before << 6) | f) & 0xFFFFFFu;
+}
+
+// The same for operands without infinities and NaNs.
+PS2_VU_INLINE std::uint32_t clip_bitsn(std::uint32_t before, v4u s, std::uint32_t w) {
+#ifdef PS2_VU_FLUSH
+    const v4u lim = vsplat(w & 0x7FFFFFFFu);
+    const v4u all = ((v4u)((v4f)s > (v4f)lim) & v4u{1u, 4u, 16u, 0u}) | ((v4u)((v4f)s < (v4f)(lim ^ 0x80000000u)) & v4u{2u, 8u, 32u, 0u});
+#if defined(__aarch64__)
+    return ((before << 6) | vaddvq_u32((uint32x4_t)all)) & 0xFFFFFFu;
+#elif defined(__clang__)
+    return ((before << 6) | __builtin_reduce_or(all)) & 0xFFFFFFu;
+#else
+    return ((before << 6) | all[0] | all[1] | all[2]) & 0xFFFFFFu;
+#endif
+#else
+    return clip_bits(before, s, w);
+#endif
+}
+
+// vu::div in single precision. The quotient is cut off, not rounded: what is left over tells whether the nearest one was above.
+PS2_VU_INLINE void vdiv(Vu0Regs &r, std::uint32_t s, std::uint32_t t) {
+    const std::uint32_t es = (s >> 23) & 0xFFu, et = (t >> 23) & 0xFFu;
+    if (es - 77u > 100u || et - 77u > 100u) [[unlikely]] {
+        vu::div(r, s, t);
+        return;
+    }
+    float a, b;
+    std::memcpy(&a, &s, 4);
+    std::memcpy(&b, &t, 4);
+    const float q = a / b;
+#if defined(__aarch64__)
+    const float rest = __builtin_fmaf(-q, b, a);
+#else
+    const double rest = static_cast<double>(a) - static_cast<double>(q) * static_cast<double>(b);
+#endif
+    std::uint32_t bits;
+    std::memcpy(&bits, &q, 4);
+    r.q = bits - ((rest != 0 && (rest < 0) != ((s >> 31) != 0)) ? 1u : 0u);
+    r.status &= ~0x30u;
 }
 
 // Q of the division unit, for programs whose flag reads were all worked out ahead of time.

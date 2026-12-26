@@ -33,6 +33,14 @@ bool on_vu_thread() { return gs::queue::role() == gs::queue::Role::Vu; }
 bool shadow(int unit) { return unit == 1 && gs::queue::vu_active() && !on_vu_thread(); }
 Unit &state(int unit) { return unit == 1 && on_vu_thread() ? g_vu_side : g_units[unit]; }
 
+// Asked once for a whole transfer: finding out on which thread this is takes a call on the Switch, and most commands are short.
+struct Side {
+    int unit;
+    Unit &u;
+    bool vu_thread, dry;
+    explicit Side(int n) : unit(n), u(state(n)), vu_thread(on_vu_thread()), dry(shadow(n)) {}
+};
+
 std::uint8_t *vu_data(int unit) { return unit ? g_vu1_mem : g_vu0_mem; }
 std::uint32_t vu_qwords(int unit) { return unit ? 1024u : 256u; }
 
@@ -54,14 +62,15 @@ std::uint32_t unpack_words(std::uint32_t cmd, const Unit &u, std::uint32_t num) 
     return (data * bits + 31) / 32;
 }
 
-void run_vu(int unit, std::uint32_t address) {
-    Unit &u = state(unit);
+void run_vu(const Side &side, std::uint32_t address) {
+    const int unit = side.unit;
+    Unit &u = side.u;
     if (unit == 1) {
         u.top = u.tops;
         u.itop = u.itops;
         u.dbf = !u.dbf;
         u.tops = u.base + (u.dbf ? u.ofst : 0);
-        if (shadow(unit)) return;
+        if (side.dry) return;
         vu::set_tops(1, u.top, u.itop);
     } else {
         u.itop = u.itops;
@@ -72,30 +81,59 @@ void run_vu(int unit, std::uint32_t address) {
 
 template <std::uint32_t Bits, std::uint32_t Components, bool Usn>
 void unpack_fast(std::uint8_t *mem, std::uint32_t mask, std::uint32_t addr, std::uint32_t wl, std::uint32_t skip, const std::uint8_t *bytes, std::uint32_t num) {
+    typedef std::int16_t v4h __attribute__((vector_size(8)));
+    typedef std::uint16_t v4uh __attribute__((vector_size(8)));
+    typedef std::int8_t v8b __attribute__((vector_size(8)));
+    typedef std::uint8_t v8ub __attribute__((vector_size(8)));
+    typedef std::int16_t v8h __attribute__((vector_size(16)));
+    typedef std::int32_t v4i __attribute__((vector_size(16)));
+    typedef std::uint32_t v4u __attribute__((vector_size(16)));
+    constexpr std::uint32_t kBytes = Bits / 8 * Components;
+    if constexpr (Bits == 32 && Components == 4) {
+        if (!skip && (addr & mask) + num <= mask + 1) {
+            std::memcpy(mem + (addr & mask) * 16, bytes, static_cast<std::size_t>(num) * 16);
+            return;
+        }
+    }
     std::uint32_t cycle = 0;
-    for (std::uint32_t n = 0; n < num; ++n) {
-        std::uint32_t value[4];
-        for (std::uint32_t j = 0; j < Components; ++j) {
-            const std::size_t at = static_cast<std::size_t>(n) * Components + j;
-            if constexpr (Bits == 32) {
-                std::memcpy(&value[j], bytes + at * 4, 4);
-            } else if constexpr (Bits == 16) {
-                std::uint16_t h;
-                std::memcpy(&h, bytes + at * 2, 2);
-                value[j] = Usn ? h : static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>(h)));
+    for (std::uint32_t n = 0; n < num; ++n, bytes += kBytes) {
+        v4i value;
+        if constexpr (Bits == 32) {
+            if constexpr (Components == 4) {
+                std::memcpy(&value, bytes, 16);
             } else {
-                value[j] = Usn ? bytes[at] : static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int8_t>(bytes[at])));
+                std::uint64_t low = 0;
+                std::uint32_t third = 0;
+                std::memcpy(&low, bytes, Components == 1 ? 4 : 8);
+                if constexpr (Components == 3) std::memcpy(&third, bytes + 8, 4);
+                if constexpr (Components == 1) low |= low << 32;
+                typedef std::uint64_t v2l __attribute__((vector_size(16)));
+                value = (v4i)v2l{low, Components == 3 ? static_cast<std::uint64_t>(third) : low};
+            }
+        } else {
+            // All of an element in one register, spread there to four lanes.
+            std::uint64_t raw = 0;
+            if constexpr (Components == 3) {
+                std::uint32_t last = 0;
+                std::memcpy(&raw, bytes, kBytes / 3 * 2);
+                std::memcpy(&last, bytes + kBytes / 3 * 2, kBytes / 3);
+                raw |= static_cast<std::uint64_t>(last) << (Bits * 2);
+            } else {
+                std::memcpy(&raw, bytes, kBytes);
+            }
+            if constexpr (Components == 1) raw *= Bits == 16 ? 0x0001000100010001ull : 0x01010101ull;
+            if constexpr (Components == 2) raw |= raw << (Bits * 2);
+            if constexpr (Bits == 16) {
+                if constexpr (Usn) value = (v4i)__builtin_convertvector((v4uh)raw, v4u);
+                else value = __builtin_convertvector((v4h)raw, v4i);
+            } else {
+                v8h wide;
+                if constexpr (Usn) wide = __builtin_convertvector((v8ub)raw, v8h);
+                else wide = __builtin_convertvector((v8b)raw, v8h);
+                value = __builtin_convertvector(__builtin_shufflevector(wide, wide, 0, 1, 2, 3), v4i);
             }
         }
-        if constexpr (Components == 1) {
-            value[1] = value[2] = value[3] = value[0];
-        } else if constexpr (Components == 2) {
-            value[2] = value[0];
-            value[3] = value[1];
-        } else if constexpr (Components == 3) {
-            value[3] = 0;
-        }
-        std::memcpy(mem + (addr & mask) * 16, value, 16);
+        std::memcpy(mem + (addr & mask) * 16, &value, 16);
         ++addr;
         if (++cycle >= wl) {
             addr += skip;
@@ -123,9 +161,10 @@ constexpr FastUnpack kFastUnpack[4][4][2] = {
     {{fast_pair<16>(1, false), fast_pair<16>(1, true)}, {fast_pair<16>(2, false), fast_pair<16>(2, true)}, {fast_pair<16>(3, false), fast_pair<16>(3, true)}, {fast_pair<16>(4, false), fast_pair<16>(4, true)}},
 };
 
-void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data) {
-    Unit &u = state(unit);
-    const bool dry = shadow(unit);
+void unpack(const Side &side, std::uint32_t cmd, const std::uint32_t *data) {
+    const int unit = side.unit;
+    Unit &u = side.u;
+    const bool dry = side.dry;
     if (dry && u.mode != 2) {
         u.num = 0;
         return;
@@ -202,8 +241,7 @@ void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data) {
     u.num = 0;
 }
 
-std::uint32_t data_words(int unit, std::uint32_t cmd) {
-    const Unit &u = state(unit);
+std::uint32_t data_words(const Unit &u, std::uint32_t cmd) {
     const std::uint32_t op = (cmd >> 24) & 0x7Fu;
     const std::uint32_t num = (cmd >> 16) & 0xFFu;
     switch (op) {
@@ -217,11 +255,12 @@ std::uint32_t data_words(int unit, std::uint32_t cmd) {
     }
 }
 
-void execute(int unit, std::uint32_t cmd, const std::uint32_t *data) {
-    Unit &u = state(unit);
+void execute(const Side &side, std::uint32_t cmd, const std::uint32_t *data) {
+    const int unit = side.unit;
+    Unit &u = side.u;
     const std::uint32_t op = (cmd >> 24) & 0x7Fu, imm = cmd & 0xFFFFu, num = (cmd >> 16) & 0xFFu;
     u.code = cmd;
-    if (!on_vu_thread()) ++g_commands[unit][op];
+    if (!side.vu_thread) ++g_commands[unit][op];
     switch (op) {
     case 0x00: break;
     case 0x01: u.cycle = imm; break;
@@ -232,13 +271,13 @@ void execute(int unit, std::uint32_t cmd, const std::uint32_t *data) {
     case 0x06: gif::set_path3_masked((imm >> 15) & 1u); break;
     case 0x07: u.mark = imm; break;
     case 0x10: case 0x11: case 0x13: break;
-    case 0x14: case 0x15: run_vu(unit, imm * 8u); break;
-    case 0x17: run_vu(unit, shadow(unit) ? 0u : vu::tpc(unit)); break;
+    case 0x14: case 0x15: run_vu(side, imm * 8u); break;
+    case 0x17: run_vu(side, side.dry ? 0u : vu::tpc(unit)); break;
     case 0x20: u.mask = data[0]; break;
     case 0x30: std::memcpy(u.row, data, 16); break;
     case 0x31: std::memcpy(u.col, data, 16); break;
     case 0x4A: {
-        if (shadow(unit)) break;
+        if (side.dry) break;
         std::uint8_t *code = unit ? g_vu1_code : g_vu0_code;
         const std::uint32_t size = unit ? 16384u : 4096u;
         const std::uint32_t count = num ? num : 256u;
@@ -253,30 +292,31 @@ void execute(int unit, std::uint32_t cmd, const std::uint32_t *data) {
         break;
     }
     case 0x50: case 0x51:
-        if (shadow(unit)) gif::scan_signals(2, reinterpret_cast<const std::uint8_t *>(data), imm ? imm : 0x10000u);
+        if (side.dry) gif::scan_signals(2, reinterpret_cast<const std::uint8_t *>(data), imm ? imm : 0x10000u);
         else gif::transfer(2, reinterpret_cast<const std::uint8_t *>(data), imm ? imm : 0x10000u);
         break;
     default:
-        if ((op & 0x60u) == 0x60u) unpack(unit, cmd, data);
+        if ((op & 0x60u) == 0x60u) unpack(side, cmd, data);
         else std::fprintf(stderr, "[vif%d] unknown command 0x%08X\n", unit, cmd);
         break;
     }
     if ((cmd & 0x80000000u) && !(u.err & 1u)) {
         u.stat |= 0xC00u;
         u.stalled = true;
-        if (!on_vu_thread()) hw::intc_raise(4u + static_cast<unsigned>(unit));
+        if (!side.vu_thread) hw::intc_raise(4u + static_cast<unsigned>(unit));
     }
 }
 
 std::size_t run(int unit, const std::uint32_t *words, std::size_t count) {
-    Unit &u = state(unit);
+    const Side side(unit);
+    Unit &u = side.u;
     std::size_t pos = 0;
     while (pos < count && !u.stalled) {
         const std::uint32_t cmd = words[pos];
         const std::size_t start = pos + 1;
-        const std::uint32_t need = data_words(unit, cmd);
+        const std::uint32_t need = data_words(u, cmd);
         if (start + need > count) break;
-        execute(unit, cmd, words + start);
+        execute(side, cmd, words + start);
         pos = start + need;
     }
     return pos;
@@ -330,6 +370,12 @@ void transfer_tag(int unit, const std::uint8_t *tag) {
     // with the words between them in that CNT's tag.
     std::uint32_t words[2];
     std::memcpy(words, tag + 8, 8);
+    if (u.pending.empty() && !u.stalled) {
+        const std::uint32_t all[4] = {0, 0, words[0], words[1]};
+        const std::size_t pos = run(unit, all, 4);
+        if (pos < 4) u.pending.assign(all + pos, all + 4);
+        return;
+    }
     if (u.pending.empty() || u.stalled) u.pending.insert(u.pending.end(), 2, 0u);
     u.pending.insert(u.pending.end(), words, words + 2);
     process(unit);

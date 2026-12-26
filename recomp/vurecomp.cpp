@@ -64,9 +64,18 @@ using Clean = std::array<std::uint8_t, 33>;
 
 std::string operand_of(Upper &u, const Clean *clean, unsigned reg) {
     if (!reg) return vreg(0);
-    if (clean && ((*clean)[reg] & 14u) == 14u) return raw(static_cast<int>(reg));
+    if (reg == kAcc || (clean && ((*clean)[reg] & 14u) == 14u)) return raw(static_cast<int>(reg));
     u.shadow_reads.push_back(static_cast<int>(reg));
     return shadow(static_cast<int>(reg));
+}
+
+// The fourth lane of the accumulator lives in accw, so that working on the other three does not have to carry it along.
+std::string acc_put(unsigned d) {
+    std::string o;
+    if ((d & 14u) == 14u) o = "acc = uv; ";
+    else if (d & 14u) o = std::format("acc = vput<{}>(acc, uv); ", d & 14u);
+    if (d & 1u) o += "accw = uv; ";
+    return o;
 }
 
 Upper upper(std::uint32_t hi, bool flags_live, const Clean *clean = nullptr) {
@@ -149,7 +158,8 @@ Upper upper(std::uint32_t hi, bool flags_live, const Clean *clean = nullptr) {
     }
     if (kind == Nop) return u;
     if (kind == Clip) {
-        u.pre = std::format("const std::uint32_t uclip = clip_bits(clip, {}, {}); ", vreg(fs), vf(ft, 3));
+        const bool sound = clean && (!fs || ((*clean)[fs] & 14u) == 14u) && (!ft || ((*clean)[ft] & 1u));
+        u.pre = std::format("const std::uint32_t uclip = clip_bits{}(clip, {}, {}); ", sound ? "n" : "", vreg(fs), vf(ft, 3));
         u.post = "clip = uclip; <clip>";
         return u;
     }
@@ -176,7 +186,7 @@ Upper upper(std::uint32_t hi, bool flags_live, const Clean *clean = nullptr) {
             u.shadow_reads.push_back(static_cast<int>(reg));
             return shadow(static_cast<int>(reg));
         };
-        std::string nb;
+        std::string nb, e;
         switch (src) {
         case Vec: nb = operand(ft, d); break;
         case Bc:
@@ -186,18 +196,19 @@ Upper upper(std::uint32_t hi, bool flags_live, const Clean *clean = nullptr) {
         default: nb = "vfix(vsplat(r.i))"; break;
         }
         const std::string ns = operand(fs, d);
-        std::string na = "acc";
-        if ((kind == Madd || kind == Msub) && !(clean && ((*clean)[kAcc] & d) == d)) {
-            u.shadow_reads.push_back(kAcc);
-            na = shadow(kAcc);
-        }
+        // The accumulator itself is never clamped, only what is made of it for a vf register.
+        const std::string na = d & 1u ? "<acc>" : "acc";
+        const bool by_lane = src == Bc && ft && kind != Add && kind != Sub;
+        if (by_lane) nb = operand(ft, b_lanes);
+        const std::string mul = by_lane ? std::format("l<{}>", bc) : "r";
         switch (kind) {
-        case Add: u.pre += std::format("const v4u uv = vaddn({}, {}); ", ns, nb); break;
-        case Sub: u.pre += std::format("const v4u uv = vsubn({}, {}); ", ns, nb); break;
-        case Mul: u.pre += std::format("const v4u uv = vmuln({}, {}); ", ns, nb); break;
-        case Madd: u.pre += std::format("const v4u uv = vmaddn({}, {}, {}); ", na, ns, nb); break;
-        default: u.pre += std::format("const v4u uv = vmsubn({}, {}, {}); ", na, ns, nb); break;
+        case Add: e = std::format("vaddr({}, {})", ns, nb); break;
+        case Sub: e = std::format("vsubr({}, {})", ns, nb); break;
+        case Mul: e = std::format("vmul{}({}, {})", mul, ns, nb); break;
+        case Madd: e = std::format("vmadd{}({}, {}, {})", mul, na, ns, nb); break;
+        default: e = std::format("vmsub{}({}, {}, {})", mul, na, ns, nb); break;
         }
+        u.pre += std::format("const v4u uv = {}({}); ", target == kAcc ? "" : "vfix", e);
     }
     if (vector) {
         std::string vb;
@@ -210,8 +221,8 @@ Upper upper(std::uint32_t hi, bool flags_live, const Clean *clean = nullptr) {
         const std::string vs = vreg(fs);
         std::string e;
         switch (kind) {
-        case Max: e = std::format("vmax({}, {})", vs, vb); break;
-        case Min: e = std::format("vmin({}, {})", vs, vb); break;
+        case Max: e = std::format("vmax{}({}, {})", u.clean == d ? "n" : "", vs, vb); break;
+        case Min: e = std::format("vmin{}({}, {})", u.clean == d ? "n" : "", vs, vb); break;
         case Abs: e = std::format("vabs({})", vs); break;
         case Ftoi: e = std::format("vftoi({}, {})", vs, frac); break;
         case Itof: e = std::format("vitof({}, {})", vs, frac); break;
@@ -219,18 +230,20 @@ Upper upper(std::uint32_t hi, bool flags_live, const Clean *clean = nullptr) {
         }
         if (!e.empty()) u.pre += std::format("const v4u uv = {}; ", e);
         u.sets_flags = target == 0 || flags;
-        if (target != 0) u.post += std::format("{0} = vput<{1}>({0}, uv); ", dst, d);
+        if (target == kAcc) u.post += acc_put(d);
+        else if (target != 0) u.post += std::format("{0} = vput<{1}>({0}, uv); ", dst, d);
         if (u.sets_flags && flags_live) flag("uv");
         return u;
     }
     // The cross product: OPMULA and OPMSUB.
     const std::string vs = operand_of(u, clean, fs), vt = operand_of(u, clean, ft);
     const std::string product = std::format("v4u{{{0}[1], {0}[2], {0}[0], 0u}}, v4u{{{1}[2], {1}[0], {1}[1], 0u}}", vs, vt);
-    if (kind == Opmula) u.pre += std::format("const v4u uv = vmuln({}); ", product);
+    if (kind == Opmula) u.pre += std::format("const v4u uv = vmulr({}); ", product);
     else u.pre += std::format("const v4u uv = vmsubn({}, {}); ", operand_of(u, clean, kAcc), product);
     u.normalized = target != 0;
     u.sets_flags = true;
-    if (target != 0) u.post += std::format("{0} = vput<{1}>({0}, uv); ", dst, d);
+    if (target == kAcc) u.post += acc_put(d);
+    else if (target != 0) u.post += std::format("{0} = vput<{1}>({0}, uv); ", dst, d);
     if (flags_live) flag("uv");
     return u;
 }
@@ -302,7 +315,7 @@ Lower lower(std::uint32_t w, std::uint32_t pc) {
             c = std::format("{{ set_vi(r, {}, r.vi[{}] - 1u); std::uint8_t *q = qword(mem, r.vi[{}]); ", it, it, it) +
                 lanes_store(dest, "q", fs) + "} ";
             break;
-        case 0x38: c = std::format("{{ const std::uint32_t qb = fl.begin_q(r); vu::div(r, {}, {}); fl.end_q(r, qb, 7u); }} ", vf(fs, static_cast<int>(fsf)), vf(ft, static_cast<int>(ftf))); break;
+        case 0x38: c = std::format("{{ const std::uint32_t qb = fl.begin_q(r); vdiv(r, {}, {}); fl.end_q(r, qb, 7u); }} ", vf(fs, static_cast<int>(fsf)), vf(ft, static_cast<int>(ftf))); break;
         case 0x39: c = std::format("{{ const std::uint32_t qb = fl.begin_q(r); vu::sqrt(r, {}); fl.end_q(r, qb, 7u); }} ", vf(ft, static_cast<int>(ftf))); break;
         case 0x3A: c = std::format("{{ const std::uint32_t qb = fl.begin_q(r); vu::rsqrt(r, {}, {}); fl.end_q(r, qb, 13u); }} ", vf(fs, static_cast<int>(fsf)), vf(ft, static_cast<int>(ftf))); break;
         case 0x3B: c = "fl.flush_q(r); "; break;
@@ -545,6 +558,27 @@ std::string generate(const Program &p, std::string &name) {
             }
         }
     }
+    // Where all of the accumulator is in acc, the fourth lane too.
+    std::map<std::uint32_t, bool> whole;
+    bool split = false;
+    for (std::uint32_t pc : pcs) {
+        whole[pc] = true;
+        const Upper u = upper(word(p.code, pc + 4), true, &clean[pc]);
+        split = split || (u.target == kAcc && u.mask != 15u);
+    }
+    for (bool changed = split; changed;) {
+        changed = false;
+        for (std::uint32_t pc : pcs) {
+            const Upper u = upper(word(p.code, pc + 4), true, &clean[pc]);
+            const bool after = u.target == kAcc ? u.mask == 15u : whole[pc];
+            if (after) continue;
+            for (std::int64_t next : successors(pc)) {
+                if (next < 0 || !in.count(static_cast<std::uint32_t>(next)) || !whole[static_cast<std::uint32_t>(next)]) continue;
+                whole[static_cast<std::uint32_t>(next)] = false;
+                changed = true;
+            }
+        }
+    }
     // Which value a flag read sees: the flags as they are, those one certain instruction set, or it depends on the way taken.
     constexpr std::int64_t kNow = -2, kStart = -1, kUnknown = -3;
     const auto sets_clip = [&](std::uint32_t pc, bool &early) {
@@ -658,7 +692,9 @@ std::string generate(const Program &p, std::string &name) {
         const Lower &l = lowers[pc];
         std::string body;
         if (keep_bk.count(pc)) body += std::format("next_bk = r.vi[{}]; ", def[pc]);
-        body += u.pre;
+        std::string pre = u.pre;
+        replace_all(pre, "<acc>", whole[pc] ? "acc" : u.mask == 1u ? "accw" : "vput<1>(acc, accw)");
+        body += pre;
         std::string lcode = l.code;
         if (const auto d = delay.find(pc); d != delay.end()) {
             for (int reg = 1; reg < 16; ++reg) {
@@ -714,6 +750,11 @@ std::string generate(const Program &p, std::string &name) {
     for (int reg = 1; reg <= kAcc; ++reg) {
         const std::string name = raw(reg), home = reg == kAcc ? "r.acc" : std::format("r.vf[{}]", reg);
         if (reg != kAcc && !mentions(o, name)) continue;
+        if (reg == kAcc) {
+            load += "    v4u acc = vfix(vload(r.acc)), accw = acc;\n    (void)accw;\n";
+            if (o.find("acc = ") != std::string::npos || o.find("accw = uv") != std::string::npos) store += split ? "    vstore(r.acc, vfix(vput<1>(acc, accw)));\n" : "    vstore(r.acc, vfix(acc));\n";
+            continue;
+        }
         load += std::format("    v4u {} = vload({});\n", name, home);
         if (o.find(name + " = vput<") != std::string::npos) store += std::format("    vstore({}, {});\n", home, name);
     }

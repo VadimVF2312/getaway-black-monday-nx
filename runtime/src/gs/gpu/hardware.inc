@@ -388,6 +388,7 @@ bool shuffle(std::uint32_t prims) {
 // Prims that read the frame may only share a draw while they do not touch each other.
 bool split_draws(std::uint32_t prims, const std::vector<State> &states, const std::vector<unsigned char> &skipped, std::vector<unsigned char> &split) {
     split.assign(prims, 0);
+    if (std::none_of(states.begin(), states.end(), [](const State &s) { return s.feedback; })) return true;
     std::size_t count = 0;
     std::uint32_t boxes[32][2], held = 0;
     for (std::uint32_t i = 0; i < prims; ++i) {
@@ -621,11 +622,14 @@ bool batch() {
         } else if (kind == 0) {
             std::uint32_t z0 = rec[24];
             const float dz[3] = {0.0f, u2f(rec[25]), u2f(rec[26])};
+            // Depths of 24 bits and what is between them are whole numbers in a float too.
+            const bool whole = z0 <= 0xFFFFFFu && std::fabs(dz[1]) <= 16777215.0f && std::fabs(dz[2]) <= 16777215.0f && zmax <= 0xFFFFFFu;
+            const float base = whole ? static_cast<float>(z0) : 0.0f, limit = static_cast<float>(zmax);
             for (std::uint32_t v = 0; v < 3; ++v, to += kTriangleWords) {
-                const double depth_at = std::min(static_cast<double>(z0) + static_cast<double>(dz[v]), static_cast<double>(zmax));
+                const float depth_at = whole ? std::min(base + dz[v], limit) : static_cast<float>(std::min(static_cast<double>(z0) + static_cast<double>(dz[v]), static_cast<double>(zmax)));
                 to[0] = f2u(u2f(rec[4 + v * 2]) + 0.5f);
                 to[1] = f2u(u2f(rec[5 + v * 2]) + 0.5f);
-                to[2] = f2u(static_cast<float>(depth_at) * kDepthScale);
+                to[2] = f2u(depth_at * kDepthScale);
                 to[3] = rec[12 + v];
                 std::memcpy(to + 4, rec + 15 + v * 3, 12);
                 to[7] = ((rec[11] >> (8 * v)) & 0xFFu) | (slot << 8);

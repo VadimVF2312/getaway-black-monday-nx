@@ -637,9 +637,12 @@ void vertex(std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint8_t f, b
 void write(std::uint32_t reg, std::uint64_t value) {
     State &s = g_state;
     ++g_writes[reg & 127u];
-    // PRIM, which most strips set to what it is, counts below when it changes. TEXFLUSH and the transfer registers are no part of a setup.
-    constexpr std::uint64_t kVertexRegs = (1ull << 0x00) | (1ull << 0x3F) | (1ull << 0x01) | (1ull << 0x02) | (1ull << 0x03) | (1ull << 0x04) | (1ull << 0x05) | (1ull << 0x0A) | (1ull << 0x0C) | (1ull << 0x0D);
-    if (reg >= 64 || !((kVertexRegs >> reg) & 1u)) ++g_setup_generation;
+    // Materials write all of their registers again, mostly what is there. Only a change in one that make_setup() reads counts.
+    const auto set = [&](std::uint64_t &to) {
+        if (to == value) return;
+        to = value;
+        ++g_setup_generation;
+    };
     static const char *seq = std::getenv("PS2_TRACE_GSSEQ");
     if (seq) {
         static std::uint64_t n = 0, start = std::strtoull(seq, nullptr, 10);
@@ -647,8 +650,7 @@ void write(std::uint32_t reg, std::uint64_t value) {
     }
     switch (reg) {
     case 0x00:
-        if (s.prim != value) ++g_setup_generation;
-        s.prim = value;
+        set(s.prim);
         s.count = 0;
         break;
     case 0x01: s.rgbaq = value; break;
@@ -659,47 +661,49 @@ void write(std::uint32_t reg, std::uint64_t value) {
     case 0x05: vertex(static_cast<std::uint32_t>(value) & 0xFFFFu, static_cast<std::uint32_t>(value >> 16) & 0xFFFFu,
                       static_cast<std::uint32_t>(value >> 32), static_cast<std::uint8_t>(s.fog >> 56), true); break;
     case 0x06: case 0x07:
-        s.ctx[reg - 6].tex0 = value;
+        set(s.ctx[reg - 6].tex0);
         load_clut(value);
         break;
-    case 0x08: case 0x09: s.ctx[reg - 8].clamp = value; break;
+    case 0x08: case 0x09: set(s.ctx[reg - 8].clamp); break;
     case 0x0A: s.fog = value; break;
     case 0x0C: vertex(static_cast<std::uint32_t>(value) & 0xFFFFu, static_cast<std::uint32_t>(value >> 16) & 0xFFFFu,
                       static_cast<std::uint32_t>(value >> 32) & 0xFFFFFFu, static_cast<std::uint8_t>(value >> 56), false); break;
     case 0x0D: vertex(static_cast<std::uint32_t>(value) & 0xFFFFu, static_cast<std::uint32_t>(value >> 16) & 0xFFFFu,
                       static_cast<std::uint32_t>(value >> 32), static_cast<std::uint8_t>(s.fog >> 56), false); break;
-    case 0x14: case 0x15: s.ctx[reg - 0x14].tex1 = value; break;
+    case 0x14: case 0x15: set(s.ctx[reg - 0x14].tex1); break;
     case 0x16: case 0x17: {
         Context &c = s.ctx[reg - 0x16];
         const std::uint64_t mask = 0xFFFFFFE0'03F00000ull;
-        c.tex0 = (c.tex0 & ~mask) | (value & mask);
+        const std::uint64_t now = (c.tex0 & ~mask) | (value & mask);
+        if (c.tex0 != now) ++g_setup_generation;
+        c.tex0 = now;
         load_clut(c.tex0);
         break;
     }
     case 0x18: case 0x19: s.ctx[reg - 0x18].xyoffset = value; break;
-    case 0x1A: s.prmodecont = value; break;
-    case 0x1B: s.prmode = value; break;
+    case 0x1A: set(s.prmodecont); break;
+    case 0x1B: set(s.prmode); break;
     case 0x1C: s.texclut = value; break;
-    case 0x22: s.scanmsk = value; break;
+    case 0x22: set(s.scanmsk); break;
     case 0x34: case 0x35: s.ctx[reg - 0x34].miptbp1 = value; break;
     case 0x36: case 0x37: s.ctx[reg - 0x36].miptbp2 = value; break;
-    case 0x3B: s.texa = value; break;
-    case 0x3D: s.fogcol = value; break;
+    case 0x3B: set(s.texa); break;
+    case 0x3D: set(s.fogcol); break;
     case 0x3F:
 #ifdef PS2_GPU
         if (gpu_on()) gpu::texflush();
 #endif
         break;
-    case 0x40: case 0x41: s.ctx[reg - 0x40].scissor = value; break;
-    case 0x42: case 0x43: s.ctx[reg - 0x42].alpha = value; break;
+    case 0x40: case 0x41: set(s.ctx[reg - 0x40].scissor); break;
+    case 0x42: case 0x43: set(s.ctx[reg - 0x42].alpha); break;
     case 0x44: s.dimx = value; break;
     case 0x45: s.dthe = value; break;
-    case 0x46: s.colclamp = value; break;
-    case 0x47: case 0x48: s.ctx[reg - 0x47].test = value; break;
-    case 0x49: s.pabe = value; break;
-    case 0x4A: case 0x4B: s.ctx[reg - 0x4A].fba = value; break;
-    case 0x4C: case 0x4D: s.ctx[reg - 0x4C].frame = value; break;
-    case 0x4E: case 0x4F: s.ctx[reg - 0x4E].zbuf = value; break;
+    case 0x46: set(s.colclamp); break;
+    case 0x47: case 0x48: set(s.ctx[reg - 0x47].test); break;
+    case 0x49: set(s.pabe); break;
+    case 0x4A: case 0x4B: set(s.ctx[reg - 0x4A].fba); break;
+    case 0x4C: case 0x4D: set(s.ctx[reg - 0x4C].frame); break;
+    case 0x4E: case 0x4F: set(s.ctx[reg - 0x4E].zbuf); break;
     case 0x50: s.bitbltbuf = value; break;
     case 0x51: s.trxpos = value; break;
     case 0x52: s.trxreg = value; break;
@@ -810,13 +814,30 @@ void write_packed_run(std::uint64_t regs, std::uint32_t nreg, std::uint32_t &reg
     if (nreg == 3 && (regs & 0xFFFu) == 0x412u && at == 0 && !traced) {
         const std::uint32_t whole = qwords / 3;
         std::uint32_t drawn = 0;
+        // Strips and lists for the GPU: the vertices lie in a row, and a triangle is three neighbours. Nothing moves in between.
+        const std::uint32_t prim = static_cast<std::uint32_t>(s.prim) & 7u;
+        bool in_row = false;
+#ifdef PS2_GPU
+        in_row = (prim == 3 || prim == 4) && gpu_on() && !cpu_raster() && capture::g_done;
+#endif
+        Vertex row[64];
+        std::uint32_t start = 0, end = 0;
+        if (in_row) {
+            end = static_cast<std::uint32_t>(s.count >= 3 ? 2 : s.count);
+            for (std::uint32_t k = 0; k < end; ++k) row[k] = s.queue[k];
+        }
         for (std::uint32_t i = 0; i < whole; ++i, data += 48) {
             std::uint32_t w[12];
             std::memcpy(w, data, 48);
             const std::uint32_t rgba = (w[4] & 0xFFu) | ((w[5] & 0xFFu) << 8) | ((w[6] & 0xFFu) << 16) | (w[7] << 24);
             const bool draw = !((w[11] >> 15) & 1u);
-            if (s.count >= 3) s.count = 2;
-            Vertex &v = s.queue[s.count++];
+            if (!in_row && s.count >= 3) s.count = 2;
+            if (end == 64) {
+                for (std::uint32_t k = start; k < end; ++k) row[k - start] = row[k];
+                end -= start;
+                start = 0;
+            }
+            Vertex &v = in_row ? row[end++] : s.queue[s.count++];
             v.x = w[8] & 0xFFFFu;
             v.y = w[9] & 0xFFFFu;
             v.z = (w[10] >> 4) & 0xFFFFFFu;
@@ -832,7 +853,22 @@ void write_packed_run(std::uint64_t regs, std::uint32_t nreg, std::uint32_t &reg
                 std::memcpy(&s.st, w, 8);
                 std::memcpy(&s.q, w + 2, 4);
             }
-            kick(draw);
+            if (!in_row) {
+                kick(draw);
+                continue;
+            }
+            if (end - start < 3) continue;
+#ifdef PS2_GPU
+            if (draw) {
+                gpu::draw(s, row + start, 3);
+                ++g_primitives;
+            }
+#endif
+            start = prim == 4 ? start + 1 : end;
+        }
+        if (in_row) {
+            s.count = static_cast<int>(end - start);
+            for (std::uint32_t k = start; k < end; ++k) s.queue[k - start] = row[k];
         }
         g_writes[4] += drawn;
         g_writes[12] += whole - drawn;

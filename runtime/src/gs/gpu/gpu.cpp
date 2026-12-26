@@ -2149,6 +2149,106 @@ void attrs(std::uint32_t *rec, int n, const Vertex &v, bool fst, const Vertex *c
     rec[11] |= static_cast<std::uint32_t>(v.f) << (8 * n);
 }
 
+// A triangle that joins the batch as it is, with a setup that is already there: nearly all of them. Its record is written
+// where it stays. draw() does the same step by step.
+inline void quick_triangle(const Vertex *v, const SetupCache &cache, int ofx, int ofy) {
+    typedef std::int32_t v4i __attribute__((vector_size(16)));
+    typedef float v4f __attribute__((vector_size(16)));
+    typedef std::uint64_t v2l __attribute__((vector_size(16)));
+    const auto low = [](v4i a, v4i b) { const v4i m = a < b; return (a & m) | (b & ~m); };
+    const auto high = [](v4i a, v4i b) { const v4i m = a > b; return (a & m) | (b & ~m); };
+    std::uint64_t at[3];
+    for (int i = 0; i < 3; ++i) std::memcpy(at + i, &v[i].x, 8);
+    const v4i offset = {ofx, ofy, ofx, ofy};
+    const v4i p = (v4i)v2l{at[0], at[1]} - offset, r = (v4i)v2l{at[2], at[2]} - offset;
+    const v4i least = low(p, r), most = high(p, r);
+    const int lox = std::min(least[0], least[2]), loy = std::min(least[1], least[3]), hix = std::max(most[0], most[2]), hiy = std::max(most[1], most[3]);
+    // The first pixel at or after a coordinate, which may be hit by one of its samples only.
+    const auto first = [](int lo, std::uint32_t samples) {
+        if (samples == 1) return (lo + 15) >> 4;
+        return static_cast<int>(std::floor(std::ceil(static_cast<float>(lo) / 16.0f * static_cast<float>(samples)) / static_cast<float>(samples)));
+    };
+    const std::uint32_t *setup = cache.setup, flags = cache.flags;
+    const int minx = std::max(static_cast<int>(setup[10] & 0xFFFFu), first(lox, g_sx)), maxx = std::min({static_cast<int>(setup[10] >> 16), ((hix + 15) >> 4) - 1, 2047});
+    if (minx > maxx) return;
+    const int miny = std::max(static_cast<int>(setup[11] & 0xFFFFu), first(loy, g_sy)), maxy = std::min({static_cast<int>(setup[11] >> 16), ((hiy + 15) >> 4) - 1, 2047});
+    if (miny > maxy) return;
+    const v4f xy = __builtin_convertvector(p, v4f) * 0.0625f, xy2 = __builtin_convertvector(r, v4f) * 0.0625f;
+    const v4f to2 = xy2 - xy; // from the first corner to the third
+    if ((xy[2] - xy[0]) * to2[1] - to2[0] * (xy[3] - xy[1]) == 0.0f) return;
+
+    Batch &b = g_batch;
+    std::uint32_t *rec = b.prims.grow(kPrimWords), *box = b.boxes.grow(2);
+    rec[0] = static_cast<std::uint32_t>(cache.pushed - 1);
+    rec[1] = 0;
+    box[0] = rec[2] = static_cast<std::uint32_t>(minx) | (static_cast<std::uint32_t>(miny) << 16);
+    box[1] = rec[3] = static_cast<std::uint32_t>(maxx) | (static_cast<std::uint32_t>(maxy) << 16);
+    std::memcpy(rec + 4, &xy, 16);
+    std::memcpy(rec + 8, &xy2, 8);
+    rec[10] = 0;
+    rec[11] = v[0].f | (static_cast<std::uint32_t>(v[1].f) << 8) | (static_cast<std::uint32_t>(v[2].f) << 16);
+    for (int i = 0; i < 3; ++i) {
+        std::memcpy(rec + 12 + i, flags & 1u ? &v[i].r : &v[2].r, 4);
+        rec[15 + i * 3] = f2u(flags & 16u ? static_cast<float>(v[i].u) : v[i].s);
+        rec[16 + i * 3] = f2u(flags & 16u ? static_cast<float>(v[i].v) : v[i].t);
+        rec[17 + i * 3] = f2u(flags & 16u ? 1.0f : v[i].q);
+    }
+    rec[24] = v[0].z;
+    rec[25] = f2u(static_cast<float>(static_cast<std::int64_t>(v[1].z) - static_cast<std::int64_t>(v[0].z)));
+    rec[26] = f2u(static_cast<float>(static_cast<std::int64_t>(v[2].z) - static_cast<std::int64_t>(v[0].z)));
+    rec[27] = 0;
+    ++b.kinds[0];
+    b.minx = std::min(b.minx, minx);
+    b.miny = std::min(b.miny, miny);
+    b.maxx = std::max(b.maxx, maxx);
+    b.maxy = std::max(b.maxy, maxy);
+    if (b.prims.size() >= kPrimWords * 65536) emit_all();
+}
+
+// The same for a line. Rain is thousands of them.
+__attribute__((noinline)) void quick_line(const Vertex *v, const SetupCache &cache, int ofx, int ofy) {
+    const std::uint32_t *setup = cache.setup, flags = cache.flags;
+    const float x0 = static_cast<float>(static_cast<int>(v[0].x) - ofx) * 0.0625f, y0 = static_cast<float>(static_cast<int>(v[0].y) - ofy) * 0.0625f;
+    const float x1 = static_cast<float>(static_cast<int>(v[1].x) - ofx) * 0.0625f, y1 = static_cast<float>(static_cast<int>(v[1].y) - ofy) * 0.0625f;
+    const int minx = std::max(static_cast<int>(setup[10] & 0xFFFFu), static_cast<int>(std::floor(std::min(x0, x1))) - 1), maxx = std::min({static_cast<int>(setup[10] >> 16), static_cast<int>(std::ceil(std::max(x0, x1))) + 1, 2047});
+    const int miny = std::max(static_cast<int>(setup[11] & 0xFFFFu), static_cast<int>(std::floor(std::min(y0, y1))) - 1), maxy = std::min({static_cast<int>(setup[11] >> 16), static_cast<int>(std::ceil(std::max(y0, y1))) + 1, 2047});
+    if (minx > maxx || miny > maxy) return;
+    Batch &b = g_batch;
+    std::uint32_t *rec = b.prims.grow(kPrimWords), *box = b.boxes.grow(2);
+    std::memset(rec, 0, kPrimWords * 4);
+    rec[0] = static_cast<std::uint32_t>(cache.pushed - 1);
+    rec[1] = 2;
+    box[0] = rec[2] = static_cast<std::uint32_t>(minx) | (static_cast<std::uint32_t>(miny) << 16);
+    box[1] = rec[3] = static_cast<std::uint32_t>(maxx) | (static_cast<std::uint32_t>(maxy) << 16);
+    rec[4] = f2u(x0);
+    rec[5] = f2u(y0);
+    rec[6] = f2u(x1);
+    rec[7] = f2u(y1);
+    rec[8] = static_cast<std::uint32_t>(static_cast<int>(std::max(std::fabs(x1 - x0), std::fabs(y1 - y0))));
+    attrs(rec, 0, v[0], flags & 16u, flags & 1u ? nullptr : &v[1]);
+    attrs(rec, 1, v[1], flags & 16u, nullptr);
+    rec[24] = v[0].z;
+    rec[25] = f2u(static_cast<float>(static_cast<std::int64_t>(v[1].z) - static_cast<std::int64_t>(v[0].z)));
+    ++b.kinds[2];
+    b.minx = std::min(b.minx, minx);
+    b.miny = std::min(b.miny, miny);
+    b.maxx = std::max(b.maxx, maxx);
+    b.maxy = std::max(b.maxy, maxy);
+    if (b.prims.size() >= kPrimWords * 65536) emit_all();
+}
+
+// Whether the next triangle or line with the setup in the cache can go that way.
+inline bool quick_ready(const SetupCache &cache) {
+    Batch &b = g_batch;
+    if (!cache.pushed || b.prims.empty() || b.key != cache.key || cache.pushed * kSetupWords != b.setups.size()) return false;
+#ifdef PS2_GL
+    if (g_stream.active || g_shuffle.on) return false;
+#endif
+    if (!(cache.flags & 2u)) return true;
+    if (b.rx0 != b.minx || b.ry0 != b.miny || b.rx1 != b.maxx || b.ry1 != b.maxy) batch_ranges();
+    return !cache.tex.overlaps(b.fb_range.lo, b.fb_range.hi) && !(b.zwrite && cache.tex.overlaps(b.z_range.lo, b.z_range.hi));
+}
+
 }
 
 Mode mode() { return g_mode; }
@@ -2345,7 +2445,24 @@ bool init(Mode m) {
     return true;
 }
 
+static void draw_any(const State &st, const Vertex *v, int count);
+
+// Kept small: the rest of draw() saves many registers on its way in, which cost as much as a triangle.
 void draw(const State &st, const Vertex *v, int count) {
+    const std::uint32_t prim = static_cast<std::uint32_t>(st.prim) & 7u;
+    const std::uint64_t attr = st.prmodecont & 1u ? st.prim : (st.prim & 7u) | (st.prmode & ~7ull);
+    const SetupCache &cache = g_setup_cache;
+    if (prim >= 1 && prim <= 5 && count >= (prim < 3 ? 2 : 3) && cache.generation == g_setup_generation && cache.attr == attr && cache.clut == g_clut_slot && !(g_image.active && !g_image.pending.empty()) && quick_ready(cache)) {
+        const std::uint64_t offset = st.ctx[(attr >> 9) & 1u].xyoffset;
+        const int ofx = static_cast<int>(offset & 0xFFFFu), ofy = static_cast<int>((offset >> 32) & 0xFFFFu);
+        if (prim < 3) quick_line(v, cache, ofx, ofy);
+        else quick_triangle(v, cache, ofx, ofy);
+        return;
+    }
+    draw_any(st, v, count);
+}
+
+__attribute__((noinline)) static void draw_any(const State &st, const Vertex *v, int count) {
     if (g_image.active && !g_image.pending.empty()) flush_image();
     std::uint64_t attr = st.prim;
     if (!(st.prmodecont & 1u)) attr = (st.prim & 7u) | (st.prmode & ~7ull);
