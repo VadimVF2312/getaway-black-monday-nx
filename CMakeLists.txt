@@ -121,7 +121,9 @@ if(PS2_GENERATED)
     if(MSVC)
         target_compile_options(ps2game PRIVATE /wd4101 /wd4102 /wd4189 /wd4244 /wd4267 /bigobj)
     else()
-        target_compile_options(ps2game PRIVATE -Wno-unused-label -Wno-unused-variable)
+        # The VUs round a product before they add it.
+        target_compile_options(ps2game PRIVATE -Wno-unused-label -Wno-unused-variable -ffp-contract=off)
+        set_source_files_properties(runtime/src/vu_micro.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
     endif()
 
     if(EMSCRIPTEN)

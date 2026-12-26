@@ -472,13 +472,8 @@ bool batch() {
     if (depth_used && b.zpsm != PSMZ24) return refuse(1);
     if (!b.fbw || b.maxx >= static_cast<int>(b.fbw) * 64 || b.fbw * 64 > kSide || b.maxy >= kSide) return refuse(2);
     if (setups > kMaxSetups) return refuse(9);
-    bool sprites = true;
-    std::size_t words = 0;
-    for (std::uint32_t i = 0; i < prims; ++i) {
-        const std::uint32_t kind = b.prims[i * kPrimWords + 1];
-        sprites = sprites && kind == 1;
-        words += kind == 1 ? kSpriteWords * 6 : kTriangleWords * (kind ? 6 : 3);
-    }
+    const bool sprites = b.kinds[1] == prims;
+    const std::size_t words = static_cast<std::size_t>(b.kinds[1]) * kSpriteWords * 6 + static_cast<std::size_t>(b.kinds[0]) * kTriangleWords * 3 + static_cast<std::size_t>(b.kinds[2] + b.kinds[3]) * kTriangleWords * 6;
     const Range frame = pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy), depth = pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy);
     if (depth_used && frame.overlaps(depth.lo, depth.hi)) return refuse(3);
     // Prims that read the frame or the depth they are drawn to (blurs) want it as it was before the batch. The textures being

@@ -149,6 +149,8 @@ struct Arena {
     void clear() { used = 0; }
     std::uint32_t *data() { return words.get(); }
     std::uint32_t &operator[](std::size_t i) { return words[i]; }
+    const std::uint32_t *data() const { return words.get(); }
+    const std::uint32_t &operator[](std::size_t i) const { return words[i]; }
 } g_arena;
 std::uint32_t g_clut_slot = 0, g_clut_loads = 0, g_texflushes = 0;
 
@@ -169,9 +171,9 @@ struct Range {
 };
 
 struct Batch {
-    std::vector<std::uint32_t> prims;
+    Arena prims, boxes;
+    std::uint32_t kinds[4] = {}; // how many triangles, sprites, lines and points
     std::vector<std::uint32_t> setups;
-    std::vector<std::uint32_t> boxes;
     std::uint64_t key = ~0ull;
     int minx = 1 << 30, miny = 1 << 30, maxx = -1, maxy = -1;
     std::uint32_t fbp = 0, fbw = 0, fpsm = 0, zbp = 0, zpsm = 0;
@@ -1158,8 +1160,24 @@ bool shuffle_read(const std::uint32_t *rec, const std::uint32_t *setup, const Ar
 }
 #endif
 
+// What only the compute rasterizer wants to know of a triangle: draw() leaves it out.
+void finish_triangle(std::uint32_t *rec) {
+    float p[6];
+    std::memcpy(p, rec + 4, sizeof p);
+    const float x0 = p[0], y0 = p[1], x1 = p[2], y1 = p[3], x2 = p[4], y2 = p[5];
+    const float area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0), sg = area > 0.0f ? 1.0f : -1.0f;
+    rec[10] = f2u(1.0f / area);
+    const auto inclusive = [&](float ax, float ay, float bx, float by) {
+        const float gx = (ay - by) * sg, gy = (bx - ax) * sg;
+        return gx > 0.0f || (gx == 0.0f && gy > 0.0f);
+    };
+    rec[27] = (inclusive(x1, y1, x2, y2) ? 1u : 0u) | (inclusive(x2, y2, x0, y0) ? 2u : 0u) | (inclusive(x0, y0, x1, y1) ? 4u : 0u);
+}
+
 void compute_batch(std::uint32_t prims) {
     Batch &b = g_batch;
+    for (std::uint32_t i = 0; i < prims; ++i)
+        if (std::uint32_t *rec = b.prims.data() + i * kPrimWords; rec[1] == 0) finish_triangle(rec);
 #ifdef PS2_GL
     if (hw::g_on) {
         for (const Range &t : g_batch_reads) hw::sync(t, false);
@@ -1272,6 +1290,7 @@ void flush_batch() {
     b.setups.clear();
     g_setup_cache.pushed = 0;
     b.boxes.clear();
+    std::fill(std::begin(b.kinds), std::end(b.kinds), 0u);
     g_batch_reads.clear();
     b.key = ~0ull;
 #ifdef PS2_GL
@@ -2356,7 +2375,7 @@ void draw(const State &st, const Vertex *v, int count) {
     const int scay0 = static_cast<int>(setup[11] & 0xFFFFu), scay1 = static_cast<int>(setup[11] >> 16);
     const auto sx = [&](const Vertex &p) { return (static_cast<float>(p.x) - static_cast<float>(ofx)) / 16.0f; };
     const auto sy = [&](const Vertex &p) { return (static_cast<float>(p.y) - static_cast<float>(ofy)) / 16.0f; };
-    const auto first = [](float lo, std::uint32_t samples) { return static_cast<int>(std::floor(std::ceil(lo * static_cast<float>(samples)) / static_cast<float>(samples))); };
+    const auto first = [](float lo, std::uint32_t samples) { return samples == 1 ? static_cast<int>(std::ceil(lo)) : static_cast<int>(std::floor(std::ceil(lo * static_cast<float>(samples)) / static_cast<float>(samples))); };
 
     std::uint32_t rec[kPrimWords] = {};
     int minx, miny, maxx, maxy;
@@ -2364,22 +2383,16 @@ void draw(const State &st, const Vertex *v, int count) {
     case 3: case 4: case 5: {
         if (count < 3) return;
         const float x0 = sx(v[0]), y0 = sy(v[0]), x1 = sx(v[1]), y1 = sy(v[1]), x2 = sx(v[2]), y2 = sy(v[2]);
-        const float area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
-        if (area == 0.0f) return;
-        minx = std::max(scax0, first(std::min({x0, x1, x2}), g_sx));
-        maxx = std::min(scax1, static_cast<int>(std::ceil(std::max({x0, x1, x2}))) - 1);
-        miny = std::max(scay0, first(std::min({y0, y1, y2}), g_sy));
-        maxy = std::min(scay1, static_cast<int>(std::ceil(std::max({y0, y1, y2}))) - 1);
+        minx = std::max(scax0, first(std::min(std::min(x0, x1), x2), g_sx));
+        maxx = std::min(scax1, static_cast<int>(std::ceil(std::max(std::max(x0, x1), x2))) - 1);
+        miny = std::max(scay0, first(std::min(std::min(y0, y1), y2), g_sy));
+        maxy = std::min(scay1, static_cast<int>(std::ceil(std::max(std::max(y0, y1), y2))) - 1);
+        // Outside, or between two pixels: nothing else has to be worked out.
+        if (minx > maxx || miny > maxy) return;
+        if ((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0) == 0.0f) return;
         rec[1] = 0;
         const float xy[6] = {x0, y0, x1, y1, x2, y2};
         for (int i = 0; i < 6; ++i) rec[4 + i] = f2u(xy[i]);
-        rec[10] = f2u(1.0f / area);
-        const float sg = area > 0.0f ? 1.0f : -1.0f;
-        const auto inclusive = [&](float ax, float ay, float bx, float by) {
-            const float gx = (ay - by) * sg, gy = (bx - ax) * sg;
-            return gx > 0.0f || (gx == 0.0f && gy > 0.0f);
-        };
-        rec[27] = (inclusive(x1, y1, x2, y2) ? 1u : 0u) | (inclusive(x2, y2, x0, y0) ? 2u : 0u) | (inclusive(x0, y0, x1, y1) ? 4u : 0u);
         for (int i = 0; i < 3; ++i) attrs(rec, i, v[i], fst, iip ? nullptr : &v[2]);
         rec[24] = v[0].z;
         rec[25] = f2u(static_cast<float>(static_cast<std::int64_t>(v[1].z) - static_cast<std::int64_t>(v[0].z)));
@@ -2537,9 +2550,9 @@ void draw(const State &st, const Vertex *v, int count) {
     rec[0] = setup_index;
     rec[2] = static_cast<std::uint32_t>(minx) | (static_cast<std::uint32_t>(miny) << 16);
     rec[3] = static_cast<std::uint32_t>(maxx) | (static_cast<std::uint32_t>(maxy) << 16);
-    b.prims.insert(b.prims.end(), rec, rec + kPrimWords);
-    b.boxes.push_back(rec[2]);
-    b.boxes.push_back(rec[3]);
+    std::memcpy(b.prims.grow(kPrimWords), rec, sizeof rec);
+    std::memcpy(b.boxes.grow(2), rec + 2, 8);
+    ++b.kinds[rec[1]];
     b.minx = std::min(b.minx, minx);
     b.miny = std::min(b.miny, miny);
     b.maxx = std::max(b.maxx, maxx);
@@ -2636,6 +2649,21 @@ void load_clut(std::uint64_t tex0, std::uint64_t texclut) {
     const std::uint64_t params[2] = {static_cast<std::uint64_t>(cbp) | (static_cast<std::uint64_t>(cpsm) << 14) | (static_cast<std::uint64_t>(csm) << 20) | (static_cast<std::uint64_t>(eight) << 21) |
                                          (static_cast<std::uint64_t>(csm && eight ? csa : 0u) << 22),
                                      csm ? static_cast<std::uint64_t>(cbw) | (static_cast<std::uint64_t>(cou) << 8) | (static_cast<std::uint64_t>(cov) << 16) : 0ull};
+    // Every material loads its palette again, mostly the one that is there.
+    static std::uint64_t last_params[2], last_clock = ~0ull;
+    static std::uint32_t last_slot = 0, last_csa = 0;
+    if (last_clock == g_page_clock && last_slot == g_clut_slot && last_params[0] == params[0] && last_params[1] == params[1] && last_csa == csa) return;
+    const struct Remember {
+        const std::uint64_t *params;
+        std::uint32_t csa;
+        ~Remember() {
+            last_params[0] = params[0];
+            last_params[1] = params[1];
+            last_clock = g_page_clock;
+            last_slot = g_clut_slot;
+            last_csa = csa;
+        }
+    } remember{params, csa};
     const std::uint64_t version = version_of(op.range);
     static std::unordered_map<std::uint64_t, std::vector<ClutOrigin>> known;
     if (known.size() > 8192) known.clear();

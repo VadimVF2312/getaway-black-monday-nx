@@ -463,6 +463,22 @@ float u2f(std::uint32_t v) {
 
 void xgkick(Unit &u, std::uint32_t address) {
     if (g_reference_dry) return;
+    // A packet that does not run past the end of the memory can go from where it is.
+    {
+        const std::uint32_t start = address & (u.data_qwords - 1);
+        std::uint32_t at = start;
+        while (at < u.data_qwords) {
+            std::uint64_t tag;
+            std::memcpy(&tag, qword(u, at), 8);
+            const std::uint32_t nloop = static_cast<std::uint32_t>(tag) & 0x7FFFu, flg = static_cast<std::uint32_t>(tag >> 58) & 3u, regs = static_cast<std::uint32_t>(tag >> 60) & 0xFu;
+            const std::uint32_t nreg = regs ? regs : 16u;
+            at += 1 + (flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop);
+            if (((tag >> 15) & 1u) && at <= u.data_qwords) {
+                gif::transfer(1, qword(u, start), at - start);
+                return;
+            }
+        }
+    }
     std::uint8_t buffer[16 * 1024 + 16];
     std::uint32_t q = address & (u.data_qwords - 1), count = 0;
     bool done = false;

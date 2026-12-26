@@ -15,7 +15,8 @@ A study project that translates the PlayStation 2 game **The Getaway: Black Mond
 - On the Switch the game runs, but not at full speed yet. The opening scenes went from 20 to 32 fps with build gpu-10 to 36 to 53 with gpu-12 (handheld, scale 1; 60 is full speed), a night scene with a car runs at 31 to 36. Build gpu-12 changed two things:
   - Triangles go to the GPU's own rasterizer instead of compute shaders (taken from the port of the first The Getaway). The picture differs slightly from the exact one; `renderer=exact` in settings.ini draws every pixel as the PlayStation 2 does, slower.
   - All VU1 programs in the game's executable are translated. Before, seven of those the opening scenes use ran in an interpreter. Should one still be missing, the Switch build saves it to `/switch/getawaybm/vu1` and names it in the log.
-- Build gpu-13 copies fewer finished buffers back to the console's memory: only for texels a sprite really reads, not for the whole declared texture (43% of the copies left in the opening at scale 1; less gain at 1.5, none at 2). It has not been measured on a console yet.
+- Build gpu-13 copies fewer finished buffers back to the console's memory: only for texels a sprite really reads, not for the whole declared texture (43% of the copies left in the opening at scale 1; less gain at 1.5, none at 2). On the console the opening scenes gained about 8%, the night scene nothing: there the processor is the limit.
+- Build gpu-14 takes work off the processor. Translated VU1 programs keep registers and flags in local variables instead of memory, and the usual vertex packets have a short path of their own. On the PC both take about half the time in the night scene, with identical frames. It has not been measured on a console yet.
 
 ## How it works
 

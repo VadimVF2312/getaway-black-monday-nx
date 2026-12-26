@@ -637,7 +637,8 @@ void vertex(std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint8_t f, b
 void write(std::uint32_t reg, std::uint64_t value) {
     State &s = g_state;
     ++g_writes[reg & 127u];
-    constexpr std::uint64_t kVertexRegs = (1ull << 0x01) | (1ull << 0x02) | (1ull << 0x03) | (1ull << 0x04) | (1ull << 0x05) | (1ull << 0x0A) | (1ull << 0x0C) | (1ull << 0x0D);
+    // PRIM, which most strips set to what it is, counts below when it changes. TEXFLUSH and the transfer registers are no part of a setup.
+    constexpr std::uint64_t kVertexRegs = (1ull << 0x00) | (1ull << 0x3F) | (1ull << 0x01) | (1ull << 0x02) | (1ull << 0x03) | (1ull << 0x04) | (1ull << 0x05) | (1ull << 0x0A) | (1ull << 0x0C) | (1ull << 0x0D);
     if (reg >= 64 || !((kVertexRegs >> reg) & 1u)) ++g_setup_generation;
     static const char *seq = std::getenv("PS2_TRACE_GSSEQ");
     if (seq) {
@@ -646,6 +647,7 @@ void write(std::uint32_t reg, std::uint64_t value) {
     }
     switch (reg) {
     case 0x00:
+        if (s.prim != value) ++g_setup_generation;
         s.prim = value;
         s.count = 0;
         break;
@@ -804,6 +806,39 @@ void write_packed_run(std::uint64_t regs, std::uint32_t nreg, std::uint32_t &reg
     State &s = g_state;
     static const bool traced = std::getenv("PS2_TRACE_GSSEQ") != nullptr;
     std::uint32_t at = reg, loops = loop;
+    // Nearly every vertex comes as ST, RGBAQ and XYZF2.
+    if (nreg == 3 && (regs & 0xFFFu) == 0x412u && at == 0 && !traced) {
+        const std::uint32_t whole = qwords / 3;
+        std::uint32_t drawn = 0;
+        for (std::uint32_t i = 0; i < whole; ++i, data += 48) {
+            std::uint32_t w[12];
+            std::memcpy(w, data, 48);
+            const std::uint32_t rgba = (w[4] & 0xFFu) | ((w[5] & 0xFFu) << 8) | ((w[6] & 0xFFu) << 16) | (w[7] << 24);
+            const bool draw = !((w[11] >> 15) & 1u);
+            if (s.count >= 3) s.count = 2;
+            Vertex &v = s.queue[s.count++];
+            v.x = w[8] & 0xFFFFu;
+            v.y = w[9] & 0xFFFFu;
+            v.z = (w[10] >> 4) & 0xFFFFFFu;
+            v.f = static_cast<std::uint8_t>(w[11] >> 4);
+            std::memcpy(&v.r, &rgba, 4);
+            std::memcpy(&v.q, w + 2, 4);
+            std::memcpy(&v.s, w, 8);
+            v.u = static_cast<std::uint32_t>(s.uv) & 0x3FFFu;
+            v.v = static_cast<std::uint32_t>(s.uv >> 16) & 0x3FFFu;
+            drawn += draw;
+            if (i + 1 == whole) { // the registers keep the last vertex
+                s.rgbaq = rgba | (static_cast<std::uint64_t>(w[2]) << 32);
+                std::memcpy(&s.st, w, 8);
+                std::memcpy(&s.q, w + 2, 4);
+            }
+            kick(draw);
+        }
+        g_writes[4] += drawn;
+        g_writes[12] += whole - drawn;
+        loops += whole;
+        qwords -= whole * 3;
+    }
     for (std::uint32_t i = 0; i < qwords; ++i, data += 16) {
         Reg128 q;
         std::memcpy(&q, data, 16);

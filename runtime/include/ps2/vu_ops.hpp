@@ -425,6 +425,8 @@ PS2_VU_INLINE v4i vmin_i(v4i a, v4i b) {
 PS2_VU_INLINE bool vany_i(v4i v) {
 #if defined(__clang__)
     return __builtin_reduce_or(v) != 0;
+#elif defined(__aarch64__)
+    return vmaxvq_u32((uint32x4_t)v) != 0;
 #else
     return (v[0] | v[1] | v[2] | v[3]) != 0;
 #endif
@@ -465,8 +467,10 @@ PS2_VU_INLINE v4f vnorm(v4f f) { return (v4f)vfix((v4u)f); }
 PS2_VU_INLINE v4u vaddn(v4u a, v4u b) { return vout((v4f)a + (v4f)b); }
 PS2_VU_INLINE v4u vsubn(v4u a, v4u b) { return vout((v4f)a - (v4f)b); }
 PS2_VU_INLINE v4u vmuln(v4u a, v4u b) { return vout((v4f)a * (v4f)b); }
-PS2_VU_INLINE v4u vmaddn(v4u acc, v4u a, v4u b) { return vout((v4f)acc + vnorm((v4f)a * (v4f)b)); }
-PS2_VU_INLINE v4u vmsubn(v4u acc, v4u a, v4u b) { return vout((v4f)acc - vnorm((v4f)a * (v4f)b)); }
+// A product that overflows is left to the clamp after the sum: with clean operands it is an infinity, never a NaN,
+// and comes out the same unless the accumulator is beyond 2^103 the other way.
+PS2_VU_INLINE v4u vmaddn(v4u acc, v4u a, v4u b) { return vout((v4f)acc + (v4f)a * (v4f)b); }
+PS2_VU_INLINE v4u vmsubn(v4u acc, v4u a, v4u b) { return vout((v4f)acc - (v4f)a * (v4f)b); }
 PS2_VU_INLINE v4u vadd(v4u a, v4u b) { return vaddn(vfix(a), vfix(b)); }
 PS2_VU_INLINE v4u vsub(v4u a, v4u b) { return vsubn(vfix(a), vfix(b)); }
 PS2_VU_INLINE v4u vmul(v4u a, v4u b) { return vmuln(vfix(a), vfix(b)); }
@@ -571,6 +575,103 @@ PS2_VU_INLINE void clip(Vu0Regs &r, const Reg128 &s, std::uint32_t w) {
     }
     r.clip = ((r.clip << 6) | f) & 0xFFFFFFu;
 }
+
+// The compiled programs keep vector registers in local variables; these work on those.
+PS2_VU_INLINE v4u vget(const std::uint8_t *q) {
+    v4u v;
+    std::memcpy(&v, q, 16);
+    return v;
+}
+// The lanes in D (x is 8, w is 1) come from now.
+template <unsigned D>
+PS2_VU_INLINE v4u vput(v4u old, v4u now) {
+    if constexpr (D == 15u) return now;
+#if defined(__aarch64__)
+    else if constexpr (D == 14u) return (v4u)vcopyq_laneq_u32((uint32x4_t)now, 3, (uint32x4_t)old, 3);
+    else if constexpr (D == 13u) return (v4u)vcopyq_laneq_u32((uint32x4_t)now, 2, (uint32x4_t)old, 2);
+    else if constexpr (D == 11u) return (v4u)vcopyq_laneq_u32((uint32x4_t)now, 1, (uint32x4_t)old, 1);
+    else if constexpr (D == 7u) return (v4u)vcopyq_laneq_u32((uint32x4_t)now, 0, (uint32x4_t)old, 0);
+    else if constexpr (D == 8u) return (v4u)vcopyq_laneq_u32((uint32x4_t)old, 0, (uint32x4_t)now, 0);
+    else if constexpr (D == 4u) return (v4u)vcopyq_laneq_u32((uint32x4_t)old, 1, (uint32x4_t)now, 1);
+    else if constexpr (D == 2u) return (v4u)vcopyq_laneq_u32((uint32x4_t)old, 2, (uint32x4_t)now, 2);
+    else if constexpr (D == 1u) return (v4u)vcopyq_laneq_u32((uint32x4_t)old, 3, (uint32x4_t)now, 3);
+    else if constexpr (D == 12u) return (v4u)vcopyq_laneq_u64((uint64x2_t)old, 0, (uint64x2_t)now, 0);
+    else if constexpr (D == 3u) return (v4u)vcopyq_laneq_u64((uint64x2_t)old, 1, (uint64x2_t)now, 1);
+#endif
+    else return vsel(old, now, v4u{D & 8u ? ~0u : 0u, D & 4u ? ~0u : 0u, D & 2u ? ~0u : 0u, D & 1u ? ~0u : 0u});
+}
+template <unsigned D>
+PS2_VU_INLINE void vset(std::uint8_t *q, v4u v) {
+    if constexpr (D == 12u) {
+        std::memcpy(q, &v, 8);
+    } else {
+        if constexpr (D != 15u) v = vput<D>(vget(q), v);
+        std::memcpy(q, &v, 16);
+    }
+}
+PS2_VU_INLINE v4u vrot(v4u v) { return v4u{v[1], v[2], v[3], v[0]}; }
+template <unsigned D>
+PS2_VU_INLINE std::uint32_t mac_bits(v4u v) {
+    constexpr std::uint32_t d0 = D & 8u ? ~0u : 0u, d1 = D & 4u ? ~0u : 0u, d2 = D & 2u ? ~0u : 0u, d3 = D & 1u ? ~0u : 0u;
+    const v4u zero = (v4u)((v & 0x7F800000u) == 0u) & v4u{8u & d0, 4u & d1, 2u & d2, 1u & d3};
+    const v4u sign = (v4u)((v4i)v < 0) & v4u{0x80u & d0, 0x40u & d1, 0x20u & d2, 0x10u & d3};
+    const v4u all = zero | sign;
+#if defined(__aarch64__)
+    return vaddvq_u32((uint32x4_t)all);
+#elif defined(__clang__)
+    return __builtin_reduce_or(all);
+#else
+    return all[0] | all[1] | all[2] | all[3];
+#endif
+}
+PS2_VU_INLINE std::uint32_t status_low(std::uint32_t mac) { return ((mac & 0xFu) ? 1u : 0u) | ((mac & 0xF0u) ? 2u : 0u); }
+// What a run of flag setting instructions leaves behind: the last one's flags and the sticky bits of all.
+PS2_VU_INLINE void leave_flags(Vu0Regs &r, bool flagged, std::uint32_t mac, std::uint32_t macs) {
+    if (!flagged) return;
+    r.mac = mac;
+    r.status = (r.status & 0xFF0u) | status_low(mac) | (status_low(macs) << 6);
+}
+PS2_VU_INLINE std::uint32_t clip_bits(std::uint32_t before, v4u s, std::uint32_t w) {
+    const auto keys = [](v4u x) {
+        const v4i m = (v4i)(x & 0x7FFFFFFFu & (v4u)((x & 0x7F800000u) != 0u));
+        const v4i negative = (v4i)x < 0;
+        return (m ^ negative) - negative;
+    };
+    const v4i x = keys(s), lim = keys(vsplat(w & 0x7FFFFFFFu));
+    const v4u all = ((v4u)(x > lim) & v4u{1u, 4u, 16u, 0u}) | ((v4u)(x < -lim) & v4u{2u, 8u, 32u, 0u});
+#if defined(__aarch64__)
+    const std::uint32_t f = vaddvq_u32((uint32x4_t)all);
+#elif defined(__clang__)
+    const std::uint32_t f = __builtin_reduce_or(all);
+#else
+    const std::uint32_t f = all[0] | all[1] | all[2] | all[3];
+#endif
+    return ((before << 6) | f) & 0xFFFFFFu;
+}
+
+// Q of the division unit, for programs whose flag reads were all worked out ahead of time.
+struct QPipe {
+    std::uint32_t t = 16, q_value = 0, q_ready = 0;
+    bool q_pending = false;
+    PS2_VU_INLINE std::uint32_t begin_q(Vu0Regs &r) {
+        flush_q(r);
+        return r.q;
+    }
+    PS2_VU_INLINE void end_q(Vu0Regs &r, std::uint32_t before, std::uint32_t latency) {
+        q_value = r.q;
+        r.q = before;
+        q_ready = t + latency;
+        q_pending = true;
+    }
+    PS2_VU_INLINE void sync_q(Vu0Regs &r) {
+        if (q_pending && t >= q_ready) flush_q(r);
+    }
+    PS2_VU_INLINE void flush_q(Vu0Regs &r) {
+        if (!q_pending) return;
+        r.q = q_value;
+        q_pending = false;
+    }
+};
 
 struct FlagPipe {
     std::uint32_t t = 16;

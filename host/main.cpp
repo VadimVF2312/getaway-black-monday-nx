@@ -1,4 +1,4 @@
-﻿#include "settings.hpp"
+#include "settings.hpp"
 #include "ps2/system.hpp"
 
 #ifdef PS2_WINDOW
@@ -258,7 +258,7 @@ int main(int argc, char **argv) {
     ensure_dir("sdmc:/switch/getawaybm/saves");
     // Log to SD card so issues can be diagnosed without nxlink.
     // Write an early marker with a plain file handle first (survives even if freopen fails).
-    const char *build_id = "getawaybm-switch 2026-12-26 gpu-13";
+    const char *build_id = "getawaybm-switch 2026-12-26 gpu-14";
     {
         std::FILE *bootlog = std::fopen("sdmc:/switch/getawaybm/getawaybm.log", "wb");
         if (bootlog) {
